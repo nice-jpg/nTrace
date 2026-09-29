@@ -18,6 +18,7 @@ from urllib import request
 from urllib.error import HTTPError, URLError
 
 from .snapshots import encode_events, image_paths
+from .diagnostics import event_ids, response_detail
 
 LOGGER = logging.getLogger("nTrace.client")
 MAX_BATCH_BYTES = 512 * 1024
@@ -170,7 +171,9 @@ class NTraceClient:
                     raise HTTPError(req.full_url, response.status, "Upload rejected", {}, None)
             except Exception as error:  # noqa: BLE001 - telemetry is deliberately fail-open.
                 status = error.code if isinstance(error, HTTPError) else None
+                diagnostic = {}
                 if isinstance(error, HTTPError):
+                    diagnostic = response_detail(error)
                     error.close()
                 if status == 409 and objects and not _restore:
                     # Receiver may have deleted a trace or restored an older database.
@@ -184,13 +187,15 @@ class NTraceClient:
                     LOGGER.warning(
                         "nTrace upload failed; status=%s error_type=%s reason_type=%s errno=%s "
                         "timeout_s=%s elapsed_s=%.3f attempts=%s events=%s bytes=%s raw_bytes=%s encoding=%s "
-                        "trace_id=%s span_id=%s dropped_events=%s%s",
+                        "trace_id=%s span_id=%s dropped_events=%s%s event_ids=%s diagnostic=%s",
                         status, type(error).__name__, type(reason).__name__,
                         reason.errno if isinstance(reason, OSError) else None,
                         self.request_timeout, time.monotonic() - started, attempt + 1,
                         len(events), len(body), raw_bytes, headers.get("Content-Encoding", "identity"),
                         events[0].get("trace_id"), events[0].get("span_id"), self.dropped_events,
                         "; increase proxy client_max_body_size / receiver body limit" if status == 413 else "",
+                        json.dumps(event_ids(events), ensure_ascii=True),
+                        json.dumps(diagnostic, ensure_ascii=True),
                     )
                     return False
                 time.sleep(min(5.0, 0.5 * (2**attempt)))

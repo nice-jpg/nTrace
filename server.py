@@ -8,15 +8,18 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 import gzip
 import io
+import json
 import logging
 import os
 from pathlib import Path
 from typing import Any, Literal
 import zlib
+from uuid import uuid4
 
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
@@ -25,6 +28,9 @@ from pydantic import field_validator, model_validator
 from .ids import MAX_SAFE_INTEGER
 from .storage import TraceStorage
 from .snapshots import MissingSnapshot
+from .diagnostics import event_ids, exception_detail, stack_frames, validation_errors
+
+LOGGER = logging.getLogger("nTrace.server")
 
 DEFAULT_DATABASE = Path(__file__).resolve().parent / "data" / "ntrace.sqlite3"
 DEFAULT_STATIC = Path(__file__).resolve().parent / "frontend" / "dist"
@@ -64,7 +70,33 @@ class EventRoute(APIRoute):
         handler = super().get_route_handler()
 
         async def receive(request: Request):
-            return await handler(EventRequest(request.scope, request.receive))
+            decoded = EventRequest(request.scope, request.receive)
+            request_id = uuid4().hex
+            try:
+                return await handler(decoded)
+            except (RequestValidationError, HTTPException) as error:
+                status = 422 if isinstance(error, RequestValidationError) else error.status_code
+                detail = {"request_id": request_id, "error_type": type(error).__name__}
+                if isinstance(error, RequestValidationError):
+                    detail["validation_errors"] = validation_errors(error.errors())
+                elif isinstance(error.detail, dict):
+                    detail.update(error.detail)
+                cause = error.__cause__ or error
+                packet = getattr(decoded, "_json", None)
+                events = packet.get("events", [packet]) if isinstance(packet, dict) else []
+                objects = packet.get("objects", {}) if isinstance(packet, dict) else {}
+                LOGGER.warning(
+                    "nTrace receive rejected; status=%s request_id=%s events=%s event_ids=%s "
+                    "snapshot_count=%s diagnostic=%s stack=%s",
+                    status, request_id, len(events) if isinstance(events, list) else 0,
+                    json.dumps(event_ids(events if isinstance(events, list) else [])),
+                    len(objects) if isinstance(objects, dict) else 0,
+                    json.dumps(detail), json.dumps(stack_frames(cause)),
+                )
+                # Retain existing plain HTTP error responses; validation errors are sanitized.
+                response = detail if isinstance(error, RequestValidationError) or isinstance(error.detail, dict) else error.detail
+                return JSONResponse(status_code=status, content={"detail": response},
+                                    headers={"X-NTrace-Request-ID": request_id})
 
         return receive
 
@@ -221,9 +253,9 @@ def create_app(
                 lambda event: TraceEvent.model_validate(event).model_dump(mode="json"),
             )
         except MissingSnapshot as error:
-            raise HTTPException(409, str(error)) from error
+            raise HTTPException(409, exception_detail(error)) from error
         except (ValueError, TypeError, RecursionError) as error:
-            raise HTTPException(422, "Invalid context snapshot packet") from error
+            raise HTTPException(422, exception_detail(error)) from error
         for event in stored:
             await stream.broadcast({"kind": "event.created", "event": _timeline_event(event)})
         return {"accepted": len(packet.events), "stored": len(stored)}

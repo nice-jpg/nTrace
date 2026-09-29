@@ -231,6 +231,25 @@ the queue can still overflow if event production continuously exceeds upload spe
 
 ## Tests
 
+### Upload failure diagnostics
+
+Upload failure diagnostics are enabled at WARNING level by default; no debug
+environment variable is required. `nTrace.client` logs bounded event identifiers
+(`trace_id`, `span_id`, `sender`, `type`, up to 64 per batch) and sanitized HTTP
+error details. Response reads are capped at 8 KiB; unknown bodies are omitted.
+`nTrace.server` logs rejected upload requests with a `request_id`, validation
+field paths/error types, snapshot count and stack frame locations. Snapshot
+errors also include a safe reason such as `Snapshot content hash mismatch` or
+`Snapshot expansion limit exceeded`. The request ID is returned to the client
+for correlation. Full inputs, validator context and arbitrary exception messages
+are not logged. Ensure your logging handlers allow WARNING from these loggers.
+
+Restart both Agent and server after updating. For a systemd receiver use
+`journalctl -u ntrace -f`; client diagnostics appear in the Agent's logs.
+Count `nTrace upload failed` lines for failed batches, not individual events;
+`events` is the batch event count and `dropped_events` is a cumulative client
+counter (do not sum it across log lines). Retries and delivery behavior are unchanged.
+
 ```bash
 PYTHONPYCACHEPREFIX=/private/tmp/path \
   python -m pytest -q nTrace/tests
