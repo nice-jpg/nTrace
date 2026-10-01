@@ -118,7 +118,7 @@ button, summary { -webkit-tap-highlight-color: transparent; }
 .agent-collapse-button:hover, .agent-collapse-button:focus-visible { color: #b4c6db; background: rgba(126,151,183,.1); outline: none; }
 .agent-collapse-button svg { width: 14px; height: 14px; transform: rotate(90deg); transition: transform .15s ease; }
 .agent-row.collapsed .agent-collapse-button svg { transform: rotate(0); }
-.agent-row.stats-selected .agent-label { background: linear-gradient(90deg, rgba(53,212,199,.1), #0b1625 72%); box-shadow: inset 2px 0 var(--cyan); }
+.agent-row.stats-selected .agent-label { background: linear-gradient(90deg, rgba(53,212,199,.1), #0b1625 72%) #0b1625; box-shadow: inset 2px 0 var(--cyan); }
 .lane { position: absolute; z-index: 1; height: 52px; border-bottom: 1px solid rgba(150,176,211,.055); overflow: visible; }
 .lane-host { top: 0; }
 .lane-llm { top: 52px; }

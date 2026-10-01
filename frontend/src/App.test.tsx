@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as api from './api'
-import App, { UserInputsSection } from './App'
+import App, { UserInputsSection, Timeline, outputText } from './App'
 import type { TraceDetail, TraceEvent, TraceSpan, TraceSummary } from './types'
 
 vi.mock('./api', () => ({
@@ -38,6 +38,43 @@ class ResizeObserverMock {
 }
 
 vi.stubGlobal('ResizeObserver', ResizeObserverMock)
+
+it('extracts only output text from message and Responses content blocks', () => {
+  expect(outputText({ content: [
+    { type: 'text', text: 'Hello' }, { type: 'output_text', text: 'world', annotations: ['hidden'] },
+    { type: 'reasoning', text: 'private' }, { type: 'function_call', name: 'tool', arguments: '{}' },
+    { type: 'image_url', image_url: 'hidden' },
+  ], usage_metadata: { tokens: 100 } })).toBe('Hello\nworld')
+  expect(outputText({ output: [{ type: 'message', content: [{ type: 'output_text', text: 'answer' }] }] })).toBe('answer')
+  expect(outputText('plain\ntext')).toBe('plain\ntext')
+  expect(outputText({ metadata: 'hidden' })).toBe('')
+  expect(outputText(null)).toBe('')
+})
+
+it('locates a selection once, allowing manual scrolling across live updates', async () => {
+  const span = timelineSpan({ spanId: 1, agentId: 1, parentAgentId: null, parentSpanId: null,
+    agentName: 'main', activationOrder: 1, second: 0 })
+  const trace: TraceDetail = { trace_id: 1, started_at: span.started_at, updated_at: span.started_at,
+    status: 'running', agent_count: 1, span_count: 1, events: [], spans: [span], agents: [{
+      agent_id: 1, parent_agent_id: null, agent_name: 'main', activation_order: 1, first_seen_at: span.started_at,
+    }] }
+  const props = { trace, selectedAgentId: null, selectedSpanId: null as number | null,
+    onSelectAgent: vi.fn(), onSelectSpan: vi.fn() }
+  const { container, rerender } = render(<Timeline {...props} />)
+  const viewport = container.querySelector('.timeline-viewport') as HTMLElement
+  const scrollTo = vi.fn()
+  viewport.scrollTo = scrollTo
+  rerender(<Timeline {...props} selectedSpanId={1} />)
+  await waitFor(() => expect(scrollTo).toHaveBeenCalledTimes(1))
+  viewport.scrollLeft = 123
+  rerender(<Timeline {...props} selectedSpanId={1} trace={{ ...trace, spans: [{ ...span }] }} />)
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(scrollTo).toHaveBeenCalledTimes(1)
+  expect(viewport.scrollLeft).toBe(123)
+  rerender(<Timeline {...props} />)
+  rerender(<Timeline {...props} selectedSpanId={1} />)
+  await waitFor(() => expect(scrollTo).toHaveBeenCalledTimes(2))
+})
 
 function timelineSpan({
   spanId, agentId, parentAgentId, parentSpanId, agentName, activationOrder, second,

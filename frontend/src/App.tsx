@@ -557,7 +557,7 @@ function RenameTraceDialog({ trace, onClose, onSave }: {
   )
 }
 
-function Timeline({ trace, selectedAgentId, selectedSpanId, onSelectAgent, onSelectSpan }: {
+export function Timeline({ trace, selectedAgentId, selectedSpanId, onSelectAgent, onSelectSpan }: {
   trace: TraceDetail
   selectedAgentId: number | null
   selectedSpanId: number | null
@@ -565,6 +565,7 @@ function Timeline({ trace, selectedAgentId, selectedSpanId, onSelectAgent, onSel
   onSelectSpan: (span: TraceSpan) => void
 }) {
   const viewportRef = useRef<HTMLDivElement>(null)
+  const locatedSelection = useRef<string | null>(null)
   const [viewportWidth, setViewportWidth] = useState(900)
   const [zoom, setZoom] = useState(1)
   const [follow, setFollow] = useState(true)
@@ -659,7 +660,13 @@ function Timeline({ trace, selectedAgentId, selectedSpanId, onSelectAgent, onSel
   }, [follow, spans.length, latestMs])
 
   useEffect(() => {
-    if (selectedSpanId === null) return
+    if (selectedSpanId === null) {
+      locatedSelection.current = null
+      return
+    }
+    const selectionKey = `${trace.trace_id}:${selectedSpanId}`
+    if (locatedSelection.current === selectionKey) return
+    setFollow(false)
     const selected = spans.find((span) => span.span_id === selectedSpanId)
     if (selected && collapsedAgentIds.has(selected.agent_id)) {
       setCollapsedAgentIds((current) => {
@@ -669,10 +676,11 @@ function Timeline({ trace, selectedAgentId, selectedSpanId, onSelectAgent, onSel
       })
       return
     }
-    window.requestAnimationFrame(() => {
+    const frame = window.requestAnimationFrame(() => {
       const viewport = viewportRef.current
       const block = viewport?.querySelector<HTMLElement>(`[data-span-id="${selectedSpanId}"]`)
       if (!viewport || !block) return
+      locatedSelection.current = selectionKey
       const viewportRect = viewport.getBoundingClientRect()
       const blockRect = block.getBoundingClientRect()
       const left = Math.max(0, viewport.scrollLeft + blockRect.left - viewportRect.left - viewport.clientWidth / 2 + blockRect.width / 2)
@@ -683,7 +691,8 @@ function Timeline({ trace, selectedAgentId, selectedSpanId, onSelectAgent, onSel
         viewport.scrollTop = top
       }
     })
-  }, [collapsedAgentIds, selectedSpanId, spans])
+    return () => window.cancelAnimationFrame(frame)
+  }, [collapsedAgentIds, selectedSpanId, spans, trace.trace_id])
 
   const tickSegments = Math.max(8, Math.min(64, Math.floor((canvasWidth - 80) / 108)))
   const ticks = Array.from({ length: tickSegments + 1 }, (_, index) => ({
@@ -1183,7 +1192,7 @@ function DetailDrawer({ span, loading, error, onLoadDetails, onClose }: {
         {span.sender === 'llm' && <>
         <JsonSection title="System prompt" value={span.system_prompt} wide loading={loading} error={error} onOpen={onLoadDetails} />
         <LazyUserInputsSection traceId={span.trace_id} spanId={span.span_id} />
-        <JsonSection title="Output" value={span.output} loading={loading} error={error} onOpen={onLoadDetails} />
+        <JsonSection title="Output" value={outputText(span.output)} loading={loading} error={error} onOpen={onLoadDetails} />
         <TokenUsageSection usage={span.token_usage ?? {}} loading={loading} error={error} onOpen={onLoadDetails} />
         </>}
         {span.sender === 'host' && <JsonSection title="Agent state" value={span.data && typeof span.data === 'object' && 'state' in span.data ? span.data.state : span.data} wide loading={loading} error={error} onOpen={onLoadDetails} />}
@@ -1371,6 +1380,20 @@ function TokenUsageSection({ usage, loading, error, onOpen }: {
 
 function TokenMetric({ label, value, tone }: { label: string; value: number; tone: string }) {
   return <div className={`token-metric ${tone}`}><span>{label}</span><strong>{value.toLocaleString()}</strong></div>
+}
+
+export function outputText(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (Array.isArray(value)) return value.map(outputText).filter(Boolean).join('\n')
+  if (!value || typeof value !== 'object') return ''
+  const item = value as Record<string, unknown>
+  // Ignore reasoning, function calls, images and provider metadata.
+  if (typeof item.type === 'string' && !['text', 'output_text', 'message', 'ai', 'AIMessage', 'AIMessageChunk'].includes(item.type)) return ''
+  if (typeof item.text === 'string') return item.text
+  if ('content' in item) return outputText(item.content)
+  if ('output' in item) return outputText(item.output)
+  if ('message' in item) return outputText(item.message)
+  return ''
 }
 
 function JsonSection({ title, value, wide = false, loading, error, onOpen }: {
