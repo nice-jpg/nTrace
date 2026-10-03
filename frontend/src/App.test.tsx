@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as api from './api'
-import App, { UserInputsSection, Timeline, outputText } from './App'
+import App, { UserInputsSection, Timeline, outputText, toolCostSlices } from './App'
 import type { TraceDetail, TraceEvent, TraceSpan, TraceSummary } from './types'
 
 vi.mock('./api', () => ({
@@ -38,6 +38,16 @@ class ResizeObserverMock {
 }
 
 vi.stubGlobal('ResizeObserver', ResizeObserverMock)
+
+it('groups only the smallest categories whose combined share stays below ten percent', () => {
+  const costs = [80, 11, 5, 4].map((weightedCost, index) => ({ name: `tool${index}`, weightedCost, toolCalls: 1 }))
+  expect(toolCostSlices(costs)).toEqual([
+    { name: 'tool0', value: 80 }, { name: 'tool1', value: 11 }, { name: '其他', value: 9 },
+  ])
+  expect(toolCostSlices([{ name: 'a', weightedCost: 90, toolCalls: 1 },
+    { name: 'b', weightedCost: 10, toolCalls: 1 }])).toHaveLength(2)
+  expect(toolCostSlices([])).toEqual([])
+})
 
 it('extracts only output text from message and Responses content blocks', () => {
   expect(outputText({ content: [
@@ -500,6 +510,15 @@ describe('trace input details', () => {
     expect(panel.parentElement).toHaveClass('trace-main-row')
 
     await waitFor(() => expect(api.fetchAgentTokenStatistics).toHaveBeenCalledWith(1, 1))
+    const refreshToggle = screen.getByRole('button', { name: '动态刷新' })
+    expect(refreshToggle).toHaveAttribute('aria-pressed', 'false')
+    const initialRequests = vi.mocked(api.fetchAgentTokenStatistics).mock.calls.length
+    fireEvent.click(refreshToggle)
+    await waitFor(() => expect(api.fetchAgentTokenStatistics).toHaveBeenCalledTimes(initialRequests + 1))
+    await waitFor(() => expect(api.fetchAgentTokenStatistics).toHaveBeenCalledTimes(initialRequests + 2), { timeout: 3000 })
+    fireEvent.click(refreshToggle)
+    await new Promise((resolve) => setTimeout(resolve, 2100))
+    expect(api.fetchAgentTokenStatistics).toHaveBeenCalledTimes(initialRequests + 2)
     const llmChart = screen.getByLabelText('LLM call token cost. W and S zoom; A and D move.')
     const subagentChart = screen.getByLabelText('Subagent call token cost. W and S zoom; A and D move.')
     fireEvent.keyDown(llmChart, { code: 'KeyW' })

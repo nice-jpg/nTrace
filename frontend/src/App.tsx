@@ -78,6 +78,7 @@ export default function App() {
   const [selectedSpan, setSelectedSpan] = useState<SpanSelection | null>(null)
   const [selectedAgentId, setSelectedAgentId] = useState<number | null>(null)
   const [agentStats, setAgentStats] = useState<AgentStatsSelection | null>(null)
+  const [liveStats, setLiveStats] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(true)
   const [connected, setConnected] = useState(false)
   const [error, setError] = useState('')
@@ -265,37 +266,44 @@ export default function App() {
   }, [loadSpanDetails, selectedSpan])
 
   useEffect(() => {
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const requestId = ++statsRequestRef.current
     if (selectedId === null || selectedAgentId === null) {
       setAgentStats(null)
       return
     }
     const cached = statsCacheRef.current.get(selectedId)?.get(selectedAgentId)
-    if (cached) {
+    if (cached && !liveStats) {
       setAgentStats({ data: cached, loading: false, error: '' })
       return
     }
-    const requestId = ++statsRequestRef.current
-    setAgentStats({ data: null, loading: true, error: '' })
-    void fetchAgentTokenStatistics(selectedId, selectedAgentId).then((statistics) => {
+    setAgentStats({ data: cached ?? null, loading: true, error: '' })
+    const refresh = () => { void fetchAgentTokenStatistics(selectedId, selectedAgentId).then((statistics) => {
+      if (cancelled || requestId !== statsRequestRef.current) return
       let traceStats = statsCacheRef.current.get(selectedId)
       if (!traceStats) {
         traceStats = new Map()
         statsCacheRef.current.set(selectedId, traceStats)
       }
       traceStats.set(selectedAgentId, statistics)
-      if (requestId === statsRequestRef.current) {
+      if (!cancelled && requestId === statsRequestRef.current) {
         setAgentStats({ data: statistics, loading: false, error: '' })
       }
     }).catch((reason) => {
-      if (requestId === statsRequestRef.current) {
-        setAgentStats({
-          data: null,
+      if (!cancelled && requestId === statsRequestRef.current) {
+        setAgentStats((current) => ({
+          data: current?.data ?? null,
           loading: false,
           error: reason instanceof Error ? reason.message : String(reason),
-        })
+        }))
       }
-    })
-  }, [selectedAgentId, selectedId])
+    }).finally(() => {
+      if (liveStats && !cancelled) timer = setTimeout(refresh, 2000)
+    }) }
+    refresh()
+    return () => { cancelled = true; clearTimeout(timer) }
+  }, [selectedAgentId, selectedId, liveStats])
 
   useEffect(() => openTraceStream(
     (event) => {
@@ -386,8 +394,10 @@ export default function App() {
               agent={detail.agents.find((agent) => agent.agent_id === selectedAgentId)!}
               trace={detail}
               statistics={agentStats}
+              live={liveStats}
+              onToggleLive={() => setLiveStats((current) => !current)}
               onSelectSpan={selectSpan}
-              onClose={() => { setSelectedAgentId(null); setAgentStats(null) }}
+              onClose={() => { setSelectedAgentId(null); setAgentStats(null); setLiveStats(false) }}
             />
           )}
         </div>}
@@ -854,10 +864,12 @@ function ConnectorLayer({ rowLayouts, spans, connectors, startMs, pixelsPerMs, w
   )
 }
 
-function AgentStatsPanel({ agent, trace, statistics, onSelectSpan, onClose }: {
+function AgentStatsPanel({ agent, trace, statistics, live, onToggleLive, onSelectSpan, onClose }: {
   agent: AgentSummary
   trace: TraceDetail
   statistics: AgentStatsSelection | null
+  live: boolean
+  onToggleLive: () => void
   onSelectSpan: (span: TraceSpan) => void
   onClose: () => void
 }) {
@@ -927,6 +939,7 @@ function AgentStatsPanel({ agent, trace, statistics, onSelectSpan, onClose }: {
         </div>
       </header>
       {statistics?.loading && <div className="stats-loading">Loading token statistics…</div>}
+      <div className="timeline-actions"><button aria-pressed={live} className={live ? 'active' : ''} onClick={onToggleLive}>动态刷新</button><span>{live ? '2s' : 'Off'}</span></div>
       {statistics?.error && <div className="stats-error">{statistics.error}</div>}
       {data && <>
         <div className="drawer-summary stats-summary">
@@ -935,6 +948,7 @@ function AgentStatsPanel({ agent, trace, statistics, onSelectSpan, onClose }: {
           <Metric label="Subagent calls" value={String(data.subagentCalls.length)} />
         </div>
         <div className="stats-chart-list">
+          <ToolCostChart costs={data.toolCosts ?? []} />
           <TokenLineChart
             title="LLM call token cost"
             subtitle={`${formatCompactNumber(llmCost)} weighted cost`}
@@ -955,6 +969,35 @@ function AgentStatsPanel({ agent, trace, statistics, onSelectSpan, onClose }: {
       </>}
     </aside>
   )
+}
+
+export function toolCostSlices(costs: NonNullable<AgentTokenStatistics['toolCosts']>) {
+  const sorted = costs.filter((item) => item.weightedCost > 0).sort((a, b) => a.weightedCost - b.weightedCost || a.name.localeCompare(b.name))
+  const total = sorted.reduce((sum, item) => sum + item.weightedCost, 0)
+  let other = 0
+  let count = 0
+  while (count < sorted.length && other + sorted[count].weightedCost < total * 0.1) {
+    other += sorted[count++].weightedCost
+  }
+  return [...sorted.slice(count).reverse().map((item) => ({ name: item.name, value: item.weightedCost })),
+    ...(other > 0 ? [{ name: '其他', value: other }] : [])]
+}
+
+function ToolCostChart({ costs }: { costs: NonNullable<AgentTokenStatistics['toolCosts']> }) {
+  const slices = useMemo(() => toolCostSlices(costs), [costs])
+  const option = useMemo<EChartsOption>(() => ({
+    tooltip: { trigger: 'item', renderMode: 'richText', formatter: '{b}\n加权开销: {c}\n占比: {d}%' },
+    legend: { type: 'scroll', bottom: 0, textStyle: { color: '#a6b8cf' } },
+    series: [{ type: 'pie', radius: ['35%', '65%'], center: ['50%', '44%'],
+      label: { show: false }, emphasis: { label: { show: true, color: '#cbd8e9' } }, data: slices }],
+  }), [slices])
+  return <section className="token-chart-card" aria-label="工具开销统计">
+    <header><div><strong>工具开销统计</strong><small>工具后下一次思考的加权开销；并行调用平分</small></div></header>
+    {slices.length === 0 ? <div className="chart-empty">暂无已归属的工具开销</div> :
+      <Suspense fallback={<div className="chart-library-loading">Loading chart…</div>}>
+        <ReactECharts option={option} notMerge opts={{ renderer: 'svg' }} style={{ height: 250, width: '100%' }} />
+      </Suspense>}
+  </section>
 }
 
 function TokenLineChart({ title, subtitle, points, color, panelWidth, onSelect }: {

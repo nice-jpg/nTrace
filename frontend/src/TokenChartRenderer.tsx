@@ -1,8 +1,8 @@
 import type { ComponentProps } from 'react'
 import ReactEChartsCore from 'echarts-for-react/lib/core'
 import * as echarts from 'echarts/core'
-import { LineChart } from 'echarts/charts'
-import { DataZoomComponent, GridComponent, TitleComponent, TooltipComponent } from 'echarts/components'
+import { LineChart, PieChart } from 'echarts/charts'
+import { DataZoomComponent, GridComponent, TitleComponent, TooltipComponent, LegendComponent } from 'echarts/components'
 import { SVGRenderer } from 'echarts/renderers'
 
 const ReactEChartsCoreRuntime = (
@@ -11,6 +11,8 @@ const ReactEChartsCoreRuntime = (
 
 echarts.use([
   LineChart,
+  PieChart,
+  LegendComponent,
   DataZoomComponent,
   GridComponent,
   TitleComponent,

@@ -3,6 +3,34 @@ from __future__ import annotations
 from nTrace.storage import TraceStorage, assemble_spans
 
 
+def test_tool_costs_share_next_thought_once_and_ignore_unfinished_tools(tmp_path):
+    storage = TraceStorage(tmp_path / "tools.sqlite3")
+    def point(kind, span, sender, second, **fields):
+        return event(kind, span_id=span, sender=sender,
+                     timestamp=f"2026-01-01T00:00:{second:02d}.000Z", **fields)
+    try:
+        storage.put_events([
+            point("start", 1, "host", 0),
+            point("start", 2, "llm", 1),
+            point("end", 2, "llm", 2, token_usage={"output_tokens": 99}),
+            point("start", 3, "tool", 3, tools_called=[{"name": "read"}]),
+            point("start", 4, "tool", 3, tools_called=[{"name": "search"}]),
+            point("start", 5, "tool", 3, tools_called=[{"name": "unfinished"}]),
+            point("end", 3, "tool", 4), point("end", 4, "tool", 4),
+            point("start", 6, "llm", 5),
+            point("end", 6, "llm", 6, token_usage={"output_tokens": 10}),
+            point("start", 7, "llm", 7),
+            point("end", 7, "llm", 8, token_usage={"output_tokens": 20}),
+        ])
+        stats = storage.get_agent_token_statistics(101, 1)
+        assert stats["toolCosts"] == [
+            {"name": "read", "weightedCost": 500, "toolCalls": 1},
+            {"name": "search", "weightedCost": 500, "toolCalls": 1},
+        ]
+    finally:
+        storage.close()
+
+
 def event(event_type="start", **overrides):
     payload = {
         "schema_version": 1,

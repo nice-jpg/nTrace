@@ -81,6 +81,7 @@ export interface AgentTokenStatistics {
   llmCalls: TokenStatPoint[]
   subagentCalls: TokenStatPoint[]
   totalCost: number
+  toolCosts?: Array<{ name: string; weightedCost: number; toolCalls: number }>
 }
 
 export interface TraceDetail extends TraceSummary {

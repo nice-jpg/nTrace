@@ -654,6 +654,16 @@ class TraceStorage:
                 """,
                 (trace_id, *relevant_agent_ids),
             ).fetchall()
+            tool_rows = self._connection.execute(
+                """
+                SELECT span_id, MIN(timestamp) AS started_at,
+                       MAX(CASE WHEN event_type='end' THEN timestamp END) AS ended_at,
+                       MAX(CASE WHEN event_type='start' THEN tool_display_json END) AS display
+                FROM events WHERE trace_id=? AND agent_id=? AND sender='tool'
+                GROUP BY span_id ORDER BY ended_at, span_id
+                """,
+                (trace_id, agent_id),
+            ).fetchall()
 
         calls: list[dict[str, Any]] = []
         for row in llm_rows:
@@ -669,6 +679,27 @@ class TraceStorage:
             )
 
         own_calls = [call for call in calls if call["agentId"] == agent_id]
+        # Attribute each completed tool invocation to exactly the next own LLM call.
+        # Multiple calls in one tool round share that model cost equally.
+        pending_tools = [row for row in tool_rows if row["ended_at"] is not None]
+        tool_costs: dict[str, dict[str, Any]] = {}
+        cursor = 0
+        for call in own_calls:
+            preceding = []
+            while cursor < len(pending_tools):
+                row = pending_tools[cursor]
+                if (row["ended_at"], row["span_id"]) > (call["startedAt"], call["spanId"]):
+                    break
+                preceding.append(row)
+                cursor += 1
+            if not preceding:
+                continue
+            share = call["weightedCost"] / len(preceding)
+            for row in preceding:
+                name = json.loads(row["display"] or "{}").get("tool_name") or "Unknown tool"
+                bucket = tool_costs.setdefault(name, {"name": name, "weightedCost": 0, "toolCalls": 0})
+                bucket["weightedCost"] += share
+                bucket["toolCalls"] += 1
         llm_points = [
             {
                 **call,
@@ -710,6 +741,7 @@ class TraceStorage:
             "agentId": agent_id,
             "llmCalls": llm_points,
             "subagentCalls": subagent_points,
+            "toolCosts": sorted(tool_costs.values(), key=lambda item: (-item["weightedCost"], item["name"])),
             "totalCost": sum(point["weightedCost"] for point in llm_points)
             + sum(point["weightedCost"] for point in subagent_points),
         }
