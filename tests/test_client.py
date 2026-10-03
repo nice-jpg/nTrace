@@ -209,6 +209,47 @@ def test_failed_delivery_is_counted_without_raising(monkeypatch, caplog):
         client.close()
 
 
+def test_unexpected_batch_failure_does_not_stop_sender(monkeypatch):
+    received = []
+    client = NTraceClient(batch_size=1)
+
+    def post(events):
+        if events[0]["span_id"] == 1:
+            raise RuntimeError("encoder failed")
+        received.extend(events)
+        return True
+
+    monkeypatch.setattr(client, "_post", post)
+    try:
+        client.emit(event(span_id=1))
+        client.emit(event(span_id=2))
+        assert client.flush(2)
+        assert [item["span_id"] for item in received] == [2]
+        assert client.failed_batches == client.dropped_events == 1
+    finally:
+        client.close()
+
+
+def test_nonfinite_host_state_preserves_timing(monkeypatch):
+    received = []
+
+    def post(req, **kwargs):
+        received.extend(json.loads(req.data)["events"])
+        return Reply()
+
+    monkeypatch.setattr("nTrace.client.request.urlopen", post)
+    client = NTraceClient(max_retries=0)
+    original = event(data={"state": {"score": float("nan")}})
+    try:
+        assert client._post([original])
+        assert received[0]["span_id"] == original["span_id"]
+        assert received[0]["timestamp"] == original["timestamp"]
+        assert client.degraded_events == 1
+        assert client.dropped_events == 0
+    finally:
+        client.close()
+
+
 def test_invalid_event_does_not_kill_worker_or_drop_neighbors(monkeypatch):
     received = []
 

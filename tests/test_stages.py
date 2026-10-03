@@ -15,6 +15,10 @@ from nTrace.server import create_app
 from nTrace.storage import TraceStorage, assemble_spans
 from nTrace.tests.test_sdk import MemoryClient
 from nTrace.tests.test_storage import event
+from nTrace.client import NTraceClient
+from nTrace.snapshots import encode_events, resolve_event
+from urllib.error import HTTPError
+import io
 
 
 class Model(FakeMessagesListChatModel):
@@ -83,6 +87,75 @@ def test_tool_failure_keeps_pair_and_original_exception(asynchronous):
     assert caught.value is error
     assert [item["type"] for item in client.events] == ["start", "end"]
     assert client.events[-1]["data"]["error_type"] == "RuntimeError"
+
+
+def test_host_excludes_poisoned_history_before_serialization():
+    # Once this historical item exists, serializing whole state rejects every later host event.
+    nested = "old tool result"
+    for _ in range(105):
+        nested = {"nested": nested}
+    encoded, objects = encode_events([event(data={"state": {"messages": [nested]}})])
+    with pytest.raises(ValueError, match="expansion limit"):
+        resolve_event(encoded[0], objects.__getitem__)
+    client = MemoryClient()
+    stage = createNTraceHostMiddleware(NTrace(agent_name="main", client=client))
+    state = {"messages": [nested], "page": "home", "pending": [1, 2]}
+    for _ in range(3):
+        stage.before_agent(state, None)
+        stage.before_model(state, None)
+    assert len(client.events) == 6
+    for item in client.events:
+        assert item["data"]["state"] == {"page": "home", "pending": [1, 2]}
+        assert item["user_inputs"] == []
+        encoded, objects = encode_events([item])
+        assert resolve_event(encoded[0], objects.__getitem__) == item
+    assert state["messages"] == [nested]
+
+
+def test_host_resume_does_not_overwrite_pending_interval():
+    client = MemoryClient()
+    trace = NTrace(agent_name="main", client=client)
+    trace.update(session_id="resume")
+    stage = createNTraceHostMiddleware(trace)
+    stage.before_agent({"messages": []}, None)
+    trace.update(session_id="resume", resume=True)
+    stage.before_agent({"messages": []}, None)
+    stage.before_model({"messages": []}, None)
+    assert len({event["span_id"] for event in client.events}) == 1
+    assert client.events[-1]["type"] == "end"
+
+
+def test_invalid_persistent_state_keeps_host_timing_and_later_events(tmp_path, monkeypatch):
+    app = create_app(database_path=tmp_path / "recovery.sqlite3", static_dir=tmp_path / "missing")
+    with TestClient(app) as api:
+        def post(req, **kwargs):
+            response = api.post(req.full_url.removeprefix("http://test"), content=req.data,
+                                headers=dict(req.header_items()))
+            if response.status_code >= 400:
+                raise HTTPError(req.full_url, response.status_code, "rejected", response.headers,
+                                io.BytesIO(response.content))
+            from nTrace.tests.test_client import Reply
+            return Reply()
+        monkeypatch.setattr("nTrace.client.request.urlopen", post)
+        client = NTraceClient(server_url="http://test", max_retries=0)
+        trace = NTrace(agent_name="main", client=client)
+        trace.update(session_id="bad-state", user_input_boundary=True)
+        stage = createNTraceHostMiddleware(trace)
+        nested = "large"
+        for _ in range(105):
+            nested = {"nested": nested}
+        try:
+            for value in (nested, nested, {"ok": True}):
+                stage.before_agent({"messages": [], "other": value}, None)
+                stage.before_model({"messages": [], "other": value}, None)
+            assert client.flush(5)
+            spans = app.state.storage.get_trace(trace.trace_id)["spans"]
+            assert len(spans) == 3 and all(not span["running"] for span in spans)
+            assert client.degraded_events == 4
+            assert client.dropped_events == 0
+            assert spans[-1]["data"]["state"] == {"other": {"ok": True}}
+        finally:
+            client.close()
 
 
 def test_tool_protocol_parent_link_and_concurrent_spans(tmp_path):

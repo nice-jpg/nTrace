@@ -33,12 +33,10 @@ class NTrace:
         client: NTraceClient | Any | None = None,
     ) -> None:
         self.agent_name = agent_name
-        self.system_prompt = system_prompt
         self.client = client if client is not None else default_client()
         self.session_id: str | None = None
         self.trace_id: int | None = None
         self._binding: TraceBinding | None = None
-        self._prepared = False
         self._active_host_span_id: int | None = None
         self._latest_host_span_id: int | None = None
 
@@ -52,7 +50,6 @@ class NTrace:
         """Replace this agent's active trace, or retain it for a resume."""
 
         if resume and self._binding is not None and self.session_id == session_id:
-            self._prepared = True
             return self._binding
         self.clear()
         self.session_id = session_id
@@ -65,20 +62,21 @@ class NTrace:
             session_id=session_id,
             user_input_boundary=user_input_boundary,
         )
-        self._prepared = True
         return self._binding
 
     def ensure_binding(self) -> TraceBinding:
-        """Consume a turn update or create a fresh standalone trace."""
+        """Use the current turn binding or create a standalone trace."""
 
         if self._binding is None:
             self.update(session_id=None)
-        self._prepared = False
         assert self._binding is not None
         return self._binding
 
     def begin_host_span(self) -> tuple[TraceBinding, int]:
         binding = self.ensure_binding()
+        # Resume/re-entry must not orphan an interval that is still pending.
+        if self._active_host_span_id is not None:
+            return binding, self._active_host_span_id
         span_id = next_id()
         self._active_host_span_id = span_id
         self._latest_host_span_id = span_id
@@ -102,7 +100,6 @@ class NTrace:
         self.session_id = None
         self.trace_id = None
         self._binding = None
-        self._prepared = False
         self._active_host_span_id = None
         self._latest_host_span_id = None
 

@@ -5,9 +5,9 @@ from types import SimpleNamespace
 
 from langchain_core.tools import StructuredTool
 
-from nTrace import NTrace, createNTraceEndMiddleware, createNTraceStartMiddleware
+from nTrace import NTrace, createNTraceHostMiddleware, createNTraceLLMMiddleware
 from nTrace.client import default_client
-from nTrace.events import current_tool_exchange, json_value, normalize_token_usage, user_inputs
+from nTrace.events import json_value, normalize_token_usage, user_inputs
 from nTrace.ids import MAX_SAFE_INTEGER, next_id
 
 
@@ -27,8 +27,7 @@ def message(role, content, **kwargs):
 def test_host_start_and_end_share_span_and_start_has_no_tool_results() -> None:
     client = MemoryClient()
     trace = NTrace(agent_name="main", system_prompt="system", client=client)
-    start = createNTraceStartMiddleware(trace)
-    end = createNTraceEndMiddleware(trace)
+    start = createNTraceHostMiddleware(trace)
     state = {
         "messages": [
             message("human", "hello"),
@@ -39,17 +38,13 @@ def test_host_start_and_end_share_span_and_start_has_no_tool_results() -> None:
     }
 
     trace.update(session_id="host-test")
+    start.before_agent(state, None)
     start.before_model(state, None)
-    end.before_model(state, None)
 
     assert [event["type"] for event in client.events] == ["start", "end"]
     assert client.events[0]["span_id"] == client.events[1]["span_id"]
     assert client.events[0]["tool_call_results"] == []
-    assert client.events[0]["user_inputs"] == [
-        {"type": "message", "role": "human", "content": "hello"},
-        {"type": "message", "role": "tool", "content": "tool-result"},
-        {"type": "message", "role": "ai", "content": "done"},
-    ]
+    assert client.events[0]["user_inputs"] == []
     assert client.events[1]["user_inputs"] == client.events[0]["user_inputs"]
     assert client.events[1]["tool_call_results"] == []
     assert client.events[1]["data"]["state"]["custom"] == {"page": 2}
@@ -58,14 +53,13 @@ def test_host_start_and_end_share_span_and_start_has_no_tool_results() -> None:
 def test_each_model_iteration_emits_a_distinct_host_span() -> None:
     client = MemoryClient()
     trace = NTrace(agent_name="main", client=client)
-    start = createNTraceStartMiddleware(trace)
-    end = createNTraceEndMiddleware(trace)
+    start = createNTraceHostMiddleware(trace)
     trace.update(session_id="iterations")
 
     for content in ("first", "second"):
         state = {"messages": [message("human", content)]}
+        start.before_agent(state, None)
         start.before_model(state, None)
-        end.before_model(state, None)
 
     assert [(item["sender"], item["type"]) for item in client.events] == [
         ("host", "start"),
@@ -81,16 +75,15 @@ def test_each_model_iteration_emits_a_distinct_host_span() -> None:
 def test_llm_span_links_to_the_latest_host_model_preparation_span() -> None:
     client = MemoryClient()
     trace = NTrace(agent_name="main", client=client)
-    start = createNTraceStartMiddleware(trace)
-    end = createNTraceEndMiddleware(trace)
+    start = createNTraceHostMiddleware(trace)
     trace.update(session_id="linked")
     state = {"messages": [message("human", "hello")]}
     request = SimpleNamespace(messages=[], system_prompt="s", system_message=None, tools=[], model_settings={})
     response = SimpleNamespace(result=[], structured_response=None)
 
+    start.before_agent(state, None)
     start.before_model(state, None)
-    end.before_model(state, None)
-    end.wrap_model_call(request, lambda _request: response)
+    createNTraceLLMMiddleware(trace).wrap_model_call(request, lambda _request: response)
 
     host_span_id = client.events[0]["span_id"]
     assert [item["sender"] for item in client.events] == ["host", "host", "llm", "llm"]
@@ -101,7 +94,7 @@ def test_llm_span_links_to_the_latest_host_model_preparation_span() -> None:
 def test_model_middleware_captures_actual_request_response_and_usage() -> None:
     client = MemoryClient()
     trace = NTrace(agent_name="main", client=client)
-    middleware = createNTraceEndMiddleware(trace)
+    middleware = createNTraceLLMMiddleware(trace)
     search_tool = StructuredTool.from_function(
         func=lambda q: q,
         name="search",
@@ -132,14 +125,11 @@ def test_model_middleware_captures_actual_request_response_and_usage() -> None:
 
     assert returned is response
     assert [event["sender"] for event in client.events] == ["llm", "llm"]
-    assert client.events[0]["tools"] == [{
-        "name": "search",
-        "description": "Search for matching records",
-    }]
+    assert client.events[0]["tools"] == []
     assert client.events[0]["user_inputs"] == [
         {"type": "message", "role": "human", "content": "actual input"}
     ]
-    assert client.events[1]["output"] == "answer"
+    assert client.events[1]["output"][0]["content"] == "answer"
     assert client.events[1]["token_usage"]["total_tokens"] == 13
     assert client.events[1]["tools_called"][0]["name"] == "search"
 
@@ -147,8 +137,8 @@ def test_model_middleware_captures_actual_request_response_and_usage() -> None:
 def test_async_model_call_is_traced() -> None:
     client = MemoryClient()
     trace = NTrace(agent_name="main", client=client)
-    start = createNTraceStartMiddleware(trace)
-    middleware = createNTraceEndMiddleware(trace)
+    start = createNTraceHostMiddleware(trace)
+    middleware = createNTraceLLMMiddleware(trace)
     request = SimpleNamespace(messages=[], system_prompt="s", system_message=None, tools=[], model_settings={})
     response = SimpleNamespace(result=[], structured_response=None)
 
@@ -156,8 +146,8 @@ def test_async_model_call_is_traced() -> None:
         async def handler(_request):
             return response
         trace.update(session_id="async-test")
+        await start.abefore_agent({"messages": []}, None)
         await start.abefore_model({"messages": []}, None)
-        await middleware.abefore_model({"messages": []}, None)
         return await middleware.awrap_model_call(request, handler)
 
     assert asyncio.run(run()) is response
@@ -286,25 +276,10 @@ def test_inputs_keep_message_reasoning_and_function_call_types() -> None:
     ]
 
 
-def test_current_tool_exchange_excludes_previous_tool_turns() -> None:
-    messages = [
-        message("ai", "", tool_calls=[{"id": "old", "name": "old_tool", "args": {}}]),
-        message("tool", "old result", tool_call_id="old"),
-        message("ai", "", tool_calls=[{"id": "new", "name": "new_tool", "args": {"value": 2}}]),
-        message("tool", "new result", tool_call_id="new"),
-    ]
-
-    calls, results = current_tool_exchange(messages)
-
-    assert [call["name"] for call in calls] == ["new_tool"]
-    assert [result["content"] for result in results] == ["new result"]
-
-
-def test_host_end_emits_only_the_current_tool_exchange() -> None:
+def test_host_omits_tool_exchange_and_message_history() -> None:
     client = MemoryClient()
     trace = NTrace(agent_name="main", client=client)
-    start = createNTraceStartMiddleware(trace)
-    end = createNTraceEndMiddleware(trace)
+    start = createNTraceHostMiddleware(trace)
     state = {"messages": [
         message("ai", "", tool_calls=[{"id": "old", "name": "old_tool", "args": {}}]),
         message("tool", "old result", tool_call_id="old"),
@@ -313,8 +288,9 @@ def test_host_end_emits_only_the_current_tool_exchange() -> None:
     ]}
 
     trace.update(session_id="current-tools")
+    start.before_agent(state, None)
     start.before_model(state, None)
-    end.before_model(state, None)
 
-    assert [call["name"] for call in client.events[1]["tools_called"]] == ["new_tool"]
-    assert [result["content"] for result in client.events[1]["tool_call_results"]] == ["new result"]
+    assert client.events[1]["tools_called"] == []
+    assert client.events[1]["tool_call_results"] == []
+    assert client.events[1]["data"]["state"] == {}

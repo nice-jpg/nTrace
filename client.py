@@ -63,6 +63,7 @@ class NTraceClient:
         self._lock = threading.Lock()
         self.dropped_events = 0
         self.failed_batches = 0
+        self.degraded_events = 0
         self._known_snapshots: OrderedDict[str, None] = OrderedDict()
         atexit.register(self.close)
 
@@ -122,6 +123,11 @@ class NTraceClient:
             try:
                 if not self._post(batch):
                     self.failed_batches += 1
+            except Exception as error:  # Keep later events flowing after an unexpected encoder failure.
+                self.failed_batches += 1
+                self.dropped_events += len(batch)
+                LOGGER.warning("nTrace sender batch failed; error_type=%s events=%s dropped_events=%s",
+                               type(error).__name__, len(batch), self.dropped_events)
             finally:
                 for _ in batch:
                     self._queue.task_done()
@@ -136,9 +142,12 @@ class NTraceClient:
                     key: node for key, node in objects.items() if key not in self._known_snapshots
                 })
             body = json.dumps(packet, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        except (TypeError, ValueError, OSError, RecursionError):
+        except (TypeError, ValueError, OSError, RecursionError) as error:
             if len(events) > 1:
                 return self._split_post(events)
+            recovered = self._recover_host_timing(events[0], type(error).__name__)
+            if recovered is not None:
+                return recovered
             self.dropped_events += len(events)
             LOGGER.warning("nTrace event/image serialization failed; dropped_events=%s", self.dropped_events)
             return False
@@ -179,9 +188,13 @@ class NTraceClient:
                     # Receiver may have deleted a trace or restored an older database.
                     self._known_snapshots.clear()
                     return self._post(events, _restore=True)
-                if status == 413 and len(events) > 1:
+                if status in {413, 422} and len(events) > 1:
                     return self._split_post(events)
-                if status == 413 or attempt >= self.max_retries:
+                if status in {413, 422}:
+                    recovered = self._recover_host_timing(events[0], f"HTTP_{status}")
+                    if recovered is not None:
+                        return recovered
+                if status in {413, 422} or attempt >= self.max_retries:
                     self.dropped_events += len(events)
                     reason = error.reason if isinstance(error, URLError) else error
                     LOGGER.warning(
@@ -200,6 +213,22 @@ class NTraceClient:
                     return False
                 time.sleep(min(5.0, 0.5 * (2**attempt)))
         return False
+
+    def _recover_host_timing(self, event: dict[str, Any], reason: str) -> bool | None:
+        """A permanently invalid state must not erase this or subsequent host intervals."""
+        data = event.get("data")
+        if event.get("sender") != "host" or not isinstance(data, dict) or "state" not in data:
+            return None
+        self.degraded_events += 1
+        LOGGER.warning(
+            "nTrace host state omitted; reason=%s trace_id=%s span_id=%s type=%s degraded_events=%s",
+            reason, event.get("trace_id"), event.get("span_id"), event.get("type"), self.degraded_events,
+        )
+        # Keep all timing/identity fields and routing markers; never invent another timestamp or ID.
+        fallback = {**event, "data": {key: data[key] for key in
+                    ("session_id", "trace_boundary", "model_skipped") if key in data}}
+        fallback["data"].update(state_omitted=True, state_error=reason)
+        return self._post([fallback])
 
     def _split_post(self, events: list[dict[str, Any]]) -> bool:
         midpoint = len(events) // 2

@@ -81,11 +81,16 @@ originate from active tool spans. SQLite upgrades the old host/LLM CHECK constra
 transactionally on startup, preserving event rows and indexes; back up the database
 before upgrading a production service. Rebuild and deploy the frontend as well.
 
-**`src/agent_runtime` is intentionally unchanged.** The old
-`createNTraceStartMiddleware` / `createNTraceEndMiddleware` remain compatibility
-factories with their existing behavior; do not combine them with the new factories.
-Existing runtime integrations therefore do not automatically emit tool spans until
-they are explicitly migrated to the three-stage middleware list.
+Only the Host/LLM/Tool stage factories are supported. The legacy Start/End
+factories and compatibility middleware have been removed. Bines already uses the
+three-stage middleware list; this change does not modify `src/agent_runtime`.
+Host snapshots include AgentState fields except `messages`; model messages are
+recorded only in the LLM lane. A rejected 413/422 batch is split to isolate invalid
+events. If a host state cannot be serialized or is rejected, its original timing
+and IDs are retried without state, with `data.state_omitted` and `data.state_error`
+recording the loss. Client warnings count these as `degraded_events`, separately
+from dropped events. Network failures still have bounded retries; this is not a
+durable delivery guarantee.
 
 Trace construction is internal to each Bines agent.
 Callers create and run `AgentRuntime` normally; no trace object or trace identifier is
@@ -98,13 +103,10 @@ context. Collectors do not carry the user-input boundary; the server infers thei
 parent/child relationships from host-span timing and recent tool calls, then persists the
 resulting trace tree.
 
-In the compatibility integration, for every model iteration, the first trace middleware emits a host start from
-`before_model`, the last trace middleware collects the prepared state and emits the
-matching host end from `before_model`, and its `wrap_model_call` emits the LLM start/end
-pair. The UI timeline advances only when an event arrives, so idle wall-clock time does
+The UI timeline advances only when an event arrives, so idle wall-clock time does
 not continuously resize existing blocks; the next event reveals the elapsed gap.
 
-The low-level `NTrace`, `createNTraceStartMiddleware`, and `createNTraceEndMiddleware`
+The low-level `NTrace` and three stage factories
 exports are intended for agent-builder implementations, not for call sites invoking an
 already-built agent. The compiled agent itself remains unwrapped and privately owns its
 single active `NTrace` instance.
