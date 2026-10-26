@@ -1,4 +1,5 @@
 import type { AgentTokenStatistics, TraceDetail, TraceEvent, TraceListItem, TraceSpan } from './types'
+import { rangeQuery, type TimeRange } from './rangeSelection'
 
 export async function fetchTraces(favorite = false): Promise<TraceListItem[]> {
   const response = await fetch(`/api/v1/traces?favorite=${favorite}`)
@@ -9,8 +10,9 @@ export async function fetchTraces(favorite = false): Promise<TraceListItem[]> {
 export async function fetchAgentTokenStatistics(
   traceId: number,
   agentId: number,
+  range?: TimeRange | null,
 ): Promise<AgentTokenStatistics> {
-  const response = await fetch(`/api/v1/traces/${traceId}/agents/${agentId}/token-stats`)
+  const response = await fetch(`/api/v1/traces/${traceId}/agents/${agentId}/token-stats${rangeQuery(range)}`)
   if (!response.ok) throw new Error(`Unable to load token statistics (${response.status})`)
   return response.json()
 }

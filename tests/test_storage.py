@@ -57,6 +57,41 @@ def event(event_type="start", **overrides):
     return payload
 
 
+def test_range_statistics_intersections_and_descendants_without_payload(tmp_path):
+    from datetime import datetime
+    storage = TraceStorage(tmp_path / "range.sqlite3")
+    def point(kind, span, sender, second, **fields):
+        return event(kind, span_id=span, sender=sender,
+                     timestamp=f"2026-01-01T00:00:{second:02d}.000Z", **fields)
+    storage.put_events([
+        point("start", 1, "host", 0),
+        point("start", 2, "llm", 1), point("end", 2, "llm", 2, token_usage={"output_tokens": 90}),
+        point("start", 3, "tool", 3, tools_called=[{"name": "read"}]), point("end", 3, "tool", 4),
+        point("start", 4, "llm", 5), point("end", 4, "llm", 7, token_usage={"output_tokens": 2}),
+        point("start", 5, "host", 5, trace_id=102, agent_name="collector"),
+        point("start", 6, "llm", 6, trace_id=102, agent_name="collector", parent_span_id=5),
+        point("end", 6, "llm", 8, trace_id=102, agent_name="collector", parent_span_id=5, token_usage={"output_tokens": 3}),
+    ])
+    base = datetime.fromisoformat("2026-01-01T00:00:00+00:00").timestamp() * 1000
+    def forbid_payload(*args, **kwargs):
+        raise AssertionError("Statistics must not resolve snapshots")
+    storage._read_payload = forbid_payload
+    try:
+        result = storage.get_range_statistics(101, base + 3500, base + 6500)
+        assert result["durationMs"] == 3000
+        assert result["llmCalls"] == 2
+        assert result["weightedCost"] == 500
+        assert [tool["name"] for tool in result["tools"]] == ["read"]
+        stats = storage.get_agent_token_statistics(101, 1, base + 5500, base + 6500)
+        assert [call["spanId"] for call in stats["llmCalls"]] == [4]
+        assert stats["subagentCalls"][0]["weightedCost"] == 300
+        assert stats["totalCost"] == 500
+        assert stats["toolCosts"][0]["weightedCost"] == 200
+        assert storage.get_range_statistics(999, base, base + 1000) is None
+    finally:
+        storage.close()
+
+
 def test_storage_is_idempotent_persistent_and_assembles_out_of_order(tmp_path) -> None:
     path = tmp_path / "trace.sqlite3"
     storage = TraceStorage(path)

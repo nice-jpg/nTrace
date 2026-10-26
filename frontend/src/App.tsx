@@ -39,6 +39,7 @@ import type {
 } from './types'
 import type { AgentRowLayout } from './traceMath'
 import { getCachedTrace, putCachedTrace } from './traceCache'
+import { RangeDrawer, intersectsRange, useRangeDrag, type TimeRange } from './rangeSelection'
 
 const ReactECharts = lazy(() => import('./TokenChartRenderer'))
 
@@ -76,7 +77,11 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<number | null>(null)
   const [detail, setDetail] = useState<TraceDetail | null>(null)
   const [selectedSpan, setSelectedSpan] = useState<SpanSelection | null>(null)
+  const [selectedRange, setSelectedRange] = useState<TimeRange | null>(null)
+  useEffect(() => { setSelectedRange(null) }, [selectedId])
   const [selectedAgentId, setSelectedAgentId] = useState<number | null>(null)
+  const [statsMode, setStatsMode] = useState<'agent' | 'range'>('agent')
+  const statisticsRange = statsMode === 'range' ? selectedRange : null
   const [agentStats, setAgentStats] = useState<AgentStatsSelection | null>(null)
   const [liveStats, setLiveStats] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(true)
@@ -216,6 +221,7 @@ export default function App() {
   }, [refreshTraces])
 
   const selectSpan = useCallback((span: TraceSpan) => {
+    setSelectedRange(null)
     spanRequestRef.current += 1
     setSelectedSpan({ timeline: span, detail: null, loading: false, error: '' })
   }, [])
@@ -273,20 +279,22 @@ export default function App() {
       setAgentStats(null)
       return
     }
-    const cached = statsCacheRef.current.get(selectedId)?.get(selectedAgentId)
+    const cached = statisticsRange ? undefined : statsCacheRef.current.get(selectedId)?.get(selectedAgentId)
     if (cached && !liveStats) {
       setAgentStats({ data: cached, loading: false, error: '' })
       return
     }
     setAgentStats({ data: cached ?? null, loading: true, error: '' })
-    const refresh = () => { void fetchAgentTokenStatistics(selectedId, selectedAgentId).then((statistics) => {
+    const refresh = () => {
+      const request = fetchAgentTokenStatistics(selectedId, selectedAgentId, statisticsRange)
+      void request.then((statistics) => {
       if (cancelled || requestId !== statsRequestRef.current) return
       let traceStats = statsCacheRef.current.get(selectedId)
       if (!traceStats) {
         traceStats = new Map()
         statsCacheRef.current.set(selectedId, traceStats)
       }
-      traceStats.set(selectedAgentId, statistics)
+      if (!statisticsRange) traceStats.set(selectedAgentId, statistics)
       if (!cancelled && requestId === statsRequestRef.current) {
         setAgentStats({ data: statistics, loading: false, error: '' })
       }
@@ -303,7 +311,7 @@ export default function App() {
     }) }
     refresh()
     return () => { cancelled = true; clearTimeout(timer) }
-  }, [selectedAgentId, selectedId, liveStats])
+  }, [selectedAgentId, selectedId, liveStats, statisticsRange])
 
   useEffect(() => openTraceStream(
     (event) => {
@@ -364,7 +372,7 @@ export default function App() {
         onFavorite={(id, favorite) => void updateTrace(id, { favorite })}
       />
 
-      <main className={`workspace ${selectedSpan ? 'detail-open' : ''}`}>
+      <main className={`workspace ${selectedSpan || selectedRange ? 'detail-open' : ''}`}>
         <header className="topbar">
           <div>
             <span className="eyebrow">AGENT SMART TRACE</span>
@@ -383,10 +391,17 @@ export default function App() {
         {!detail && !error && <EmptyState />}
         {detail && <div className={`trace-main-row ${selectedAgentId !== null ? 'stats-open' : ''}`}>
           <Timeline
+            key={detail.trace_id}
             trace={detail}
-            selectedAgentId={selectedAgentId}
+            selectedRange={selectedRange}
+            onClearRange={() => { setSelectedRange(null); if (statsMode === 'range') setSelectedAgentId(null) }}
+            onSelectRange={(range, agentId) => {
+              setSelectedSpan(null); setSelectedRange(range); setStatsMode('range'); setLiveStats(false)
+              setSelectedAgentId(agentId)
+            }}
+            selectedAgentId={statsMode === 'agent' ? selectedAgentId : null}
             selectedSpanId={selectedSpan?.timeline.span_id ?? null}
-            onSelectAgent={setSelectedAgentId}
+            onSelectAgent={(id) => { setStatsMode('agent'); setSelectedAgentId(id); setLiveStats(false) }}
             onSelectSpan={selectSpan}
           />
           {selectedAgentId !== null && detail.agents.some((agent) => agent.agent_id === selectedAgentId) && (
@@ -401,7 +416,11 @@ export default function App() {
             />
           )}
         </div>}
-        {selectedSpan && (
+        {selectedRange && detail && <RangeDrawer traceId={detail.trace_id} range={selectedRange}
+          agents={detail.agents} spans={detail.spans}
+          onClose={() => { setSelectedRange(null); if (statsMode === 'range') setSelectedAgentId(null) }}
+          onSelect={(id) => { const span = detail.spans.find(item => item.span_id === id); if (span) selectSpan(span) }} />}
+        {selectedSpan && !selectedRange && (
           <DetailDrawer
             key={`${selectedSpan.timeline.trace_id}:${selectedSpan.timeline.span_id}`}
             span={selectedSpan.detail ?? selectedSpan.timeline}
@@ -567,14 +586,24 @@ function RenameTraceDialog({ trace, onClose, onSave }: {
   )
 }
 
-export function Timeline({ trace, selectedAgentId, selectedSpanId, onSelectAgent, onSelectSpan }: {
+export function Timeline({ trace, selectedAgentId, selectedSpanId, onSelectAgent, onSelectSpan, selectedRange = null, onSelectRange, onClearRange }: {
   trace: TraceDetail
   selectedAgentId: number | null
   selectedSpanId: number | null
   onSelectAgent: (agentId: number) => void
   onSelectSpan: (span: TraceSpan) => void
+  selectedRange?: TimeRange | null
+  onSelectRange?: (range: TimeRange, agentId: number) => void
+  onClearRange?: () => void
 }) {
   const viewportRef = useRef<HTMLDivElement>(null)
+  const pointerAgentRef = useRef<number | null>(null)
+  const agentUnderPointer = (event: ReactPointerEvent<HTMLDivElement>): number | null => {
+    // Pointer capture retargets events to the viewport; hit-test the real cursor position.
+    const target = document.elementFromPoint?.(event.clientX, event.clientY) ?? event.target as HTMLElement
+    const row = target instanceof Element ? target.closest<HTMLElement>('[data-agent-id]') : null
+    return row ? Number(row.dataset.agentId) : null
+  }
   const locatedSelection = useRef<string | null>(null)
   const [viewportWidth, setViewportWidth] = useState(900)
   const [zoom, setZoom] = useState(1)
@@ -606,6 +635,12 @@ export function Timeline({ trace, selectedAgentId, selectedSpanId, onSelectAgent
   const basePixelsPerMs = Math.max(0.01, fitPixelsPerMs)
   const pixelsPerMs = basePixelsPerMs * zoom
   const canvasWidth = Math.max(contentViewport, durationMs * pixelsPerMs + 80)
+  const rangeDrag = useRangeDrag(viewportRef, startMs, latestMs, pixelsPerMs, onSelectRange ? range => {
+    if (pointerAgentRef.current !== null) onSelectRange(range, pointerAgentRef.current)
+  } : undefined)
+  const visibleRange = selectedRange
+  const selectedSpanIds = useMemo(() => new Set(visibleRange
+    ? spans.filter(span => intersectsRange(span, visibleRange)).map(span => span.span_id) : []), [spans, visibleRange])
   const connectorSpans = useMemo(() => childConnectorSpans(spans), [spans])
   const childParentIds = useMemo(() => new Set(
     connectorSpans.map((span) => span.parent_span_id!),
@@ -646,7 +681,7 @@ export function Timeline({ trace, selectedAgentId, selectedSpanId, onSelectAgent
     setFollow(false)
     viewport.scrollBy({
       left: (direction === 'left' ? -1 : 1) * Math.max(120, viewport.clientWidth * 0.24),
-      behavior: 'smooth',
+      behavior: 'instant',
     })
   }, [])
 
@@ -728,6 +763,24 @@ export function Timeline({ trace, selectedAgentId, selectedSpanId, onSelectAgent
       </div>
       <div
         className="timeline-viewport"
+        {...rangeDrag.handlers}
+        onDoubleClick={(event) => {
+          if ((event.target as HTMLElement).matches('.lane, .timeline-stage, .timeline-viewport')) onClearRange?.()
+        }}
+        onPointerDown={(event) => {
+          pointerAgentRef.current = agentUnderPointer(event)
+          setFollow(false); rangeDrag.handlers.onPointerDown(event)
+        }}
+        onPointerMove={(event) => {
+          rangeDrag.handlers.onPointerMove(event)
+          if (!event.buttons) return
+          const agentId = agentUnderPointer(event)
+          if (agentId !== null) pointerAgentRef.current = agentId
+        }}
+        onPointerUp={(event) => {
+          pointerAgentRef.current = agentUnderPointer(event) ?? pointerAgentRef.current
+          rangeDrag.handlers.onPointerUp(event)
+        }}
         ref={viewportRef}
         tabIndex={0}
         aria-label="Trace timeline. W and S zoom; A and D move horizontally."
@@ -742,6 +795,15 @@ export function Timeline({ trace, selectedAgentId, selectedSpanId, onSelectAgent
             {ticks.map((tick) => <div className="tick" key={tick.left} style={{ left: tick.left }}><span>{formatTickLabel(tick.elapsed, durationMs)}</span></div>)}
           </div>
           <ConnectorLayer rowLayouts={rowLayouts} spans={spans} connectors={connectorSpans} startMs={startMs} pixelsPerMs={pixelsPerMs} width={canvasWidth} height={rowsHeight} />
+          <div ref={rangeDrag.overlayRef} hidden className="time-range-selection" style={{ height: RULER_HEIGHT + rowsHeight }}>
+            <time className="range-start" /><time className="range-end" />
+          </div>
+          {visibleRange && <div className="time-range-selection" data-testid="time-range-selection" style={{
+            left: LABEL_WIDTH + (visibleRange.startMs - startMs) * pixelsPerMs,
+            width: Math.max(1, (visibleRange.endMs - visibleRange.startMs) * pixelsPerMs),
+            height: RULER_HEIGHT + rowsHeight,
+          }}><time className="range-start">{new Date(visibleRange.startMs).toISOString().slice(11, 23)}</time>
+            <time className="range-end">{new Date(visibleRange.endMs).toISOString().slice(11, 23)}</time></div>}
           {agents.map((agent, agentIndex) => (
             <AgentRows
               key={agent.agent_id}
@@ -757,6 +819,7 @@ export function Timeline({ trace, selectedAgentId, selectedSpanId, onSelectAgent
               eventOrder={eventOrder}
               childParentIds={childParentIds}
               selectedSpanId={selectedSpanId}
+              selectedSpanIds={selectedSpanIds}
               onSelectAgent={() => onSelectAgent(agent.agent_id)}
               onSelectSpan={onSelectSpan}
               onToggleCollapsed={() => setCollapsedAgentIds((current) => {
@@ -773,7 +836,7 @@ export function Timeline({ trace, selectedAgentId, selectedSpanId, onSelectAgent
   )
 }
 
-function AgentRows({ agent, layout, statsSelected, spans, startMs, timelineEndMs, pixelsPerMs, canvasWidth, viewportWidth, eventOrder, childParentIds, selectedSpanId, onSelectAgent, onSelectSpan, onToggleCollapsed }: {
+function AgentRows({ agent, layout, statsSelected, spans, startMs, timelineEndMs, pixelsPerMs, canvasWidth, viewportWidth, eventOrder, childParentIds, selectedSpanId, selectedSpanIds, onSelectAgent, onSelectSpan, onToggleCollapsed }: {
   agent: AgentSummary
   layout: AgentRowLayout
   statsSelected: boolean
@@ -786,12 +849,13 @@ function AgentRows({ agent, layout, statsSelected, spans, startMs, timelineEndMs
   eventOrder: Map<number, number>
   childParentIds: Set<number>
   selectedSpanId: number | null
+  selectedSpanIds: Set<number>
   onSelectAgent: () => void
   onSelectSpan: (span: TraceSpan) => void
   onToggleCollapsed: () => void
 }) {
   return (
-    <div className={`agent-row ${layout.collapsed ? 'collapsed' : ''} ${statsSelected ? 'stats-selected' : ''}`} style={{ top: RULER_HEIGHT + layout.top, height: layout.height }}>
+    <div data-agent-id={agent.agent_id} className={`agent-row ${layout.collapsed ? 'collapsed' : ''} ${statsSelected ? 'stats-selected' : ''}`} style={{ top: RULER_HEIGHT + layout.top, height: layout.height }}>
       <div className="agent-label">
         <span className="agent-index">{String(agent.activation_order).padStart(2, '0')}</span>
         <button className="agent-name-button" onClick={onSelectAgent} aria-label={`Show token statistics for agent ${agent.agent_name}`}>
@@ -816,7 +880,7 @@ function AgentRows({ agent, layout, statsSelected, spans, startMs, timelineEndMs
               <button
                 key={span.span_id}
                 data-span-id={span.span_id}
-                className={`trace-block ${sender} ${span.tool_error ? 'tool-error' : ''} ${span.running ? 'running' : ''} ${selectedSpanId === span.span_id ? 'selected' : ''}`}
+                className={`trace-block ${sender} ${span.tool_error ? 'tool-error' : ''} ${span.running ? 'running' : ''} ${selectedSpanId === span.span_id || selectedSpanIds.has(span.span_id) ? 'selected' : ''}`}
                 style={{
                   left: layout.left,
                   width: layout.width,
@@ -928,18 +992,14 @@ function AgentStatsPanel({ agent, trace, statistics, live, onToggleLive, onSelec
         }}
       ><span /></div>
       <header className="drawer-header stats-header">
-        <div>
-          <span className="sender-chip host">Agent</span>
-          <h2>{agent.agent_name}<small>token statistics</small></h2>
-        </div>
         <div className="drawer-actions">
-          <button onClick={() => setPanelWidth((current) => clampPanelWidth(current - 64))} aria-label="Narrow token statistics panel">−</button>
-          <button onClick={() => setPanelWidth((current) => clampPanelWidth(current + 64))} aria-label="Widen token statistics panel">+</button>
+          <button className={`icon-button refresh-toggle ${live ? 'active' : ''}`} aria-label="动态刷新" title="动态刷新" aria-pressed={live} onClick={onToggleLive}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 12-1l2 6M4 12l2 6a7 7 0 0 0 12-1" /></svg>
+          </button>
           <button className="icon-button" onClick={onClose} aria-label="Close agent statistics"><Icon name="close" /></button>
         </div>
       </header>
       {statistics?.loading && <div className="stats-loading">Loading token statistics…</div>}
-      <div className="timeline-actions"><button aria-pressed={live} className={live ? 'active' : ''} onClick={onToggleLive}>动态刷新</button><span>{live ? '2s' : 'Off'}</span></div>
       {statistics?.error && <div className="stats-error">{statistics.error}</div>}
       {data && <>
         <div className="drawer-summary stats-summary">

@@ -327,10 +327,25 @@ def create_app(
         return page
 
     @app.get("/api/v1/traces/{trace_id}/agents/{agent_id}/token-stats")
-    async def get_agent_token_statistics(trace_id: int, agent_id: int) -> dict[str, Any]:
-        statistics = storage.get_agent_token_statistics(trace_id, agent_id)
+    def get_agent_token_statistics(trace_id: int, agent_id: int,
+                                   start_ms: float | None = Query(None, ge=0, allow_inf_nan=False),
+                                   end_ms: float | None = Query(None, ge=0, allow_inf_nan=False)) -> dict[str, Any]:
+        if (start_ms is None) != (end_ms is None) or (start_ms is not None and end_ms < start_ms):
+            raise HTTPException(status_code=422, detail="Invalid time range")
+        statistics = storage.get_agent_token_statistics(trace_id, agent_id, start_ms, end_ms)
         if statistics is None:
             raise HTTPException(status_code=404, detail="Agent not found")
+        return statistics
+
+    @app.get("/api/v1/traces/{trace_id}/range-stats")
+    def get_range_statistics(trace_id: int,
+                             start_ms: float = Query(..., ge=0, allow_inf_nan=False),
+                             end_ms: float = Query(..., ge=0, allow_inf_nan=False)) -> dict[str, Any]:
+        if end_ms < start_ms:
+            raise HTTPException(status_code=422, detail="Invalid time range")
+        statistics = storage.get_range_statistics(trace_id, start_ms, end_ms)
+        if statistics is None:
+            raise HTTPException(status_code=404, detail="Trace not found")
         return statistics
 
     @app.delete("/api/v1/traces/{trace_id}")

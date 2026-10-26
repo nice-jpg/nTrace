@@ -86,6 +86,76 @@ it('locates a selection once, allowing manual scrolling across live updates', as
   await waitFor(() => expect(scrollTo).toHaveBeenCalledTimes(2))
 })
 
+it('preserves selected timestamps and span highlights when zooming', () => {
+  const span = timelineSpan({ spanId: 1, agentId: 1, parentAgentId: null, parentSpanId: null,
+    agentName: 'main', activationOrder: 1, second: 0 })
+  const trace: TraceDetail = { trace_id: 1, started_at: span.started_at, updated_at: span.started_at,
+    status: 'running', agent_count: 1, span_count: 1, events: [], spans: [span], agents: [{
+      agent_id: 1, parent_agent_id: null, agent_name: 'main', activation_order: 1, first_seen_at: span.started_at,
+    }] }
+  const range = { startMs: Date.parse(span.started_at), endMs: Date.parse(span.started_at) + 250 }
+  const onSelectRange = vi.fn()
+  const { container } = render(<Timeline trace={trace} selectedAgentId={null} selectedSpanId={null}
+    selectedRange={range} onSelectRange={onSelectRange} onSelectAgent={vi.fn()} onSelectSpan={vi.fn()} />)
+  const overlay = screen.getByTestId('time-range-selection')
+  const timestamps = overlay.textContent
+  const width = parseFloat(overlay.style.width)
+  fireEvent.click(screen.getByRole('button', { name: 'Zoom in around viewport center' }))
+  expect(parseFloat(overlay.style.width)).toBeGreaterThan(width)
+  expect(overlay.textContent).toBe(timestamps)
+  expect(container.querySelector('[data-span-id="1"]')).toHaveClass('selected')
+  expect(onSelectRange).not.toHaveBeenCalled()
+  const viewport = container.querySelector('.timeline-viewport') as HTMLElement
+  viewport.scrollBy = vi.fn()
+  fireEvent.keyDown(viewport, { code: 'KeyD' })
+  fireEvent.keyDown(viewport, { code: 'KeyD', repeat: true })
+  expect(viewport.scrollBy).toHaveBeenLastCalledWith(expect.objectContaining({ behavior: 'instant' }))
+})
+
+it('opens range charts on release, but agent names always request full statistics', async () => {
+  const originalPointerEvent = window.PointerEvent
+  window.PointerEvent = MouseEvent as typeof PointerEvent
+  const span = timelineSpan({ spanId: 1, agentId: 1, parentAgentId: null, parentSpanId: null,
+    agentName: 'main', activationOrder: 1, second: 0 })
+  const trace: TraceDetail = { trace_id: 1, started_at: span.started_at, updated_at: span.started_at,
+    status: 'completed', agent_count: 1, span_count: 1, events: [], spans: [span], agents: [{
+      agent_id: 1, parent_agent_id: null, agent_name: 'main', activation_order: 1, first_seen_at: span.started_at,
+    }] }
+  vi.mocked(api.fetchTraces).mockResolvedValue([trace])
+  trace.agents.push({ agent_id: 2, parent_agent_id: 1, agent_name: 'collector', activation_order: 2, first_seen_at: span.started_at })
+  vi.mocked(api.fetchTrace).mockResolvedValue(trace)
+  vi.mocked(api.fetchAgentTokenStatistics).mockResolvedValue({ agentId: 1, totalCost: 0, llmCalls: [], subagentCalls: [] })
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: true, json: async () => ({
+    durationMs: 100, spanCount: 1, llmCalls: 0, tools: [], weightedCost: 0,
+    uncachedInputTokens: 0, cachedTokens: 0, outputTokens: 0,
+  }) } as Response)
+  try {
+    const { container } = render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '#1' }))
+    await screen.findByRole('heading', { name: 'Trace 1' })
+    const viewport = container.querySelector('.timeline-viewport') as HTMLElement
+    viewport.setPointerCapture = vi.fn()
+    viewport.hasPointerCapture = vi.fn(() => false)
+    fireEvent.pointerDown(container.querySelector('[data-agent-id="2"] .lane')!, { button: 0, clientX: 220 })
+    fireEvent.pointerMove(viewport, { clientX: 400, buttons: 1 })
+    expect(api.fetchAgentTokenStatistics).not.toHaveBeenCalled()
+    fireEvent.pointerUp(viewport, { clientX: 400 })
+    expect(screen.getByLabelText('Token statistics for agent collector')).toBeInTheDocument()
+    await waitFor(() => expect(api.fetchAgentTokenStatistics).toHaveBeenCalledWith(1, 2,
+      expect.objectContaining({ startMs: expect.any(Number), endMs: expect.any(Number) })))
+    fireEvent.pointerMove(container.querySelector('[data-agent-id="1"] .lane')!, { clientX: 400, buttons: 0 })
+    await new Promise(resolve => setTimeout(resolve, 200))
+    expect(api.fetchAgentTokenStatistics).toHaveBeenCalledTimes(1)
+    expect(screen.getByLabelText('Token statistics for agent collector')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Show token statistics for agent main' }))
+    await waitFor(() => expect(api.fetchAgentTokenStatistics).toHaveBeenLastCalledWith(1, 1, null))
+    expect(screen.getByLabelText('Token statistics for agent main')).toBeInTheDocument()
+    expect(screen.getByLabelText('Selected time range statistics')).toBeInTheDocument()
+  } finally {
+    cleanup(); fetchMock.mockRestore(); window.PointerEvent = originalPointerEvent
+  }
+})
+
 function timelineSpan({
   spanId, agentId, parentAgentId, parentSpanId, agentName, activationOrder, second,
 }: {
@@ -509,11 +579,15 @@ describe('trace input details', () => {
     expect(screen.getByText('Subagent call token cost')).toBeInTheDocument()
     expect(panel.parentElement).toHaveClass('trace-main-row')
 
-    await waitFor(() => expect(api.fetchAgentTokenStatistics).toHaveBeenCalledWith(1, 1))
+    await waitFor(() => expect(api.fetchAgentTokenStatistics).toHaveBeenCalledWith(1, 1, null))
     const refreshToggle = screen.getByRole('button', { name: '动态刷新' })
+    expect(refreshToggle.textContent).toBe('')
+    expect(screen.queryByRole('button', { name: 'Widen token statistics panel' })).not.toBeInTheDocument()
+    expect(panel.querySelector('.stats-header')?.textContent).toBe('')
     expect(refreshToggle).toHaveAttribute('aria-pressed', 'false')
     const initialRequests = vi.mocked(api.fetchAgentTokenStatistics).mock.calls.length
     fireEvent.click(refreshToggle)
+    expect(refreshToggle).toHaveClass('active')
     await waitFor(() => expect(api.fetchAgentTokenStatistics).toHaveBeenCalledTimes(initialRequests + 1))
     await waitFor(() => expect(api.fetchAgentTokenStatistics).toHaveBeenCalledTimes(initialRequests + 2), { timeout: 3000 })
     fireEvent.click(refreshToggle)
@@ -534,7 +608,7 @@ describe('trace input details', () => {
     }
     const localRange = rangeSize(llmRenderer)
     const originalWidth = Number.parseFloat(panel.style.flexBasis)
-    fireEvent.click(screen.getByRole('button', { name: 'Widen token statistics panel' }))
+    fireEvent.keyDown(screen.getByRole('separator', { name: 'Resize token statistics panel' }), { key: 'ArrowLeft' })
     await waitFor(() => expect(Number.parseFloat(panel.style.flexBasis)).toBeGreaterThan(originalWidth))
     await waitFor(() => expect(rangeSize(llmRenderer)).toBeGreaterThan(localRange))
 

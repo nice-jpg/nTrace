@@ -9,6 +9,20 @@ from nTrace.server import create_app
 from nTrace.tests.test_storage import event
 
 
+def test_time_range_endpoints_validate_bounds(tmp_path):
+    app = create_app(database_path=tmp_path / "range.sqlite3", static_dir=tmp_path / "missing")
+    with TestClient(app) as client:
+        assert client.post("/api/v1/events", json={"events": [event(), event("end")]}).status_code == 200
+        result = client.get("/api/v1/traces/101/range-stats?start_ms=1767225600000&end_ms=1767225602000")
+        assert result.status_code == 200
+        assert result.json()["spanCount"] == 1
+        assert result.json()["durationMs"] == 2000
+        assert client.get("/api/v1/traces/101/range-stats?start_ms=2&end_ms=1").status_code == 422
+        assert client.get("/api/v1/traces/101/range-stats?start_ms=nan&end_ms=1").status_code == 422
+        assert client.get("/api/v1/traces/101/agents/1/token-stats?start_ms=1").status_code == 422
+        assert client.get("/api/v1/traces/999/range-stats?start_ms=0&end_ms=1").status_code == 404
+
+
 def test_compressed_packets_validate_and_broadcast(tmp_path):
     app = create_app(database_path=tmp_path / "server.sqlite3", static_dir=tmp_path / "missing")
     headers = {"Content-Type": "application/json", "Content-Encoding": "gzip"}

@@ -28,6 +28,14 @@ def tool_display(event: dict[str, Any]) -> dict[str, Any]:
     return {"tool_name": name, "tool_error": bool(failed)}
 
 
+def _in_time_range(started: str, ended: str | None, start_ms: float | None, end_ms: float | None) -> bool:
+    if start_ms is None or end_ms is None:
+        return True
+    start = datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp() * 1000
+    end = datetime.fromisoformat(ended.replace("Z", "+00:00")).timestamp() * 1000 if ended else float("inf")
+    return start <= end_ms and end >= start_ms
+
+
 class TraceStorage:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
@@ -603,6 +611,8 @@ class TraceStorage:
         self,
         trace_id: int,
         agent_id: int,
+        start_ms: float | None = None,
+        end_ms: float | None = None,
     ) -> dict[str, Any] | None:
         """Load token-only data for one agent and its direct child call trees."""
 
@@ -635,6 +645,7 @@ class TraceStorage:
                 f"""
                 SELECT span_id, agent_id,
                        MIN(timestamp) AS started_at,
+                       MAX(CASE WHEN event_type='end' THEN timestamp END) AS ended_at,
                        MAX(CASE WHEN event_type='start' THEN token_usage_json END) AS start_usage,
                        MAX(CASE WHEN event_type='end' THEN token_usage_json END) AS end_usage
                 FROM events
@@ -674,6 +685,7 @@ class TraceStorage:
                     "spanId": int(row["span_id"]),
                     "agentId": int(row["agent_id"]),
                     "startedAt": str(row["started_at"]),
+                    "endedAt": row["ended_at"],
                     **_token_cost_breakdown(end_usage or start_usage),
                 }
             )
@@ -694,12 +706,16 @@ class TraceStorage:
                 cursor += 1
             if not preceding:
                 continue
+            if not _in_time_range(call["startedAt"], call["endedAt"], start_ms, end_ms):
+                continue
             share = call["weightedCost"] / len(preceding)
             for row in preceding:
                 name = json.loads(row["display"] or "{}").get("tool_name") or "Unknown tool"
                 bucket = tool_costs.setdefault(name, {"name": name, "weightedCost": 0, "toolCalls": 0})
                 bucket["weightedCost"] += share
                 bucket["toolCalls"] += 1
+        calls = [call for call in calls if _in_time_range(call["startedAt"], call["endedAt"], start_ms, end_ms)]
+        own_calls = [call for call in calls if call["agentId"] == agent_id]
         llm_points = [
             {
                 **call,
@@ -725,6 +741,8 @@ class TraceStorage:
                 continue
             descendants = _descendant_agent_ids(child_id, children_by_parent)
             branch_calls = [call for call in calls if call["agentId"] in descendants]
+            if start_ms is not None and not branch_calls:
+                continue
             total = _sum_token_costs(branch_calls)
             subagent_points.append(
                 {
@@ -744,6 +762,32 @@ class TraceStorage:
             "toolCosts": sorted(tool_costs.values(), key=lambda item: (-item["weightedCost"], item["name"])),
             "totalCost": sum(point["weightedCost"] for point in llm_points)
             + sum(point["weightedCost"] for point in subagent_points),
+        }
+
+    def get_range_statistics(self, trace_id: int, start_ms: float, end_ms: float) -> dict[str, Any] | None:
+        """Aggregate compact columns only; never resolve message/context snapshots."""
+        with self._lock:
+            if self._connection.execute("SELECT 1 FROM traces WHERE trace_id=?", (trace_id,)).fetchone() is None:
+                return None
+            rows = self._connection.execute(
+                """SELECT span_id, agent_id, sender, MIN(timestamp) AS started_at,
+                          MAX(CASE WHEN event_type='end' THEN timestamp END) AS ended_at,
+                          MAX(CASE WHEN event_type='end' THEN token_usage_json END) AS usage,
+                          MAX(tool_display_json) AS display
+                   FROM events WHERE trace_id=? GROUP BY span_id
+                   ORDER BY started_at, span_id""", (trace_id,),
+            ).fetchall()
+        selected = [row for row in rows if _in_time_range(row["started_at"], row["ended_at"], start_ms, end_ms)]
+        llm = [row for row in selected if row["sender"] == "llm"]
+        tools = [row for row in selected if row["sender"] == "tool"]
+        return {
+            "durationMs": end_ms - start_ms,
+            "spanCount": len(selected),
+            "llmCalls": len(llm),
+            **_sum_token_costs([_token_cost_breakdown(json.loads(row["usage"] or "{}")) for row in llm]),
+            "tools": [{"spanId": row["span_id"], "agentId": row["agent_id"],
+                       "startedAt": row["started_at"],
+                       "name": json.loads(row["display"] or "{}").get("tool_name") or "Tool"} for row in tools],
         }
 
     def get_span(self, trace_id: int, span_id: int) -> dict[str, Any] | None:
