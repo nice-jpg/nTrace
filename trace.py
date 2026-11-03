@@ -20,6 +20,7 @@ class TraceBinding:
     parent_agent_id: int | None = None
     parent_span_id: int | None = None
     user_input_boundary: bool = False
+    parent_trace_id: int | None = None
 
 
 class NTrace:
@@ -46,6 +47,8 @@ class NTrace:
         session_id: str | None,
         resume: bool = False,
         user_input_boundary: bool = False,
+        parent_trace_id: int | None = None,
+        parent_span_id: int | None = None,
     ) -> TraceBinding:
         """Replace this agent's active trace, or retain it for a resume."""
 
@@ -61,6 +64,8 @@ class NTrace:
             activation_order=1,
             session_id=session_id,
             user_input_boundary=user_input_boundary,
+            parent_trace_id=parent_trace_id,
+            parent_span_id=parent_span_id,
         )
         return self._binding
 
@@ -134,6 +139,11 @@ class NTrace:
             extra_data = {"session_id": binding.session_id, **extra_data}
             if binding.user_input_boundary:
                 extra_data["trace_boundary"] = "user_input"
+            if binding.parent_trace_id is not None:
+                extra_data["trace_parent"] = {
+                    "trace_id": binding.parent_trace_id,
+                    "span_id": binding.parent_span_id,
+                }
         event = {
             "schema_version": SCHEMA_VERSION,
             "trace_id": binding.trace_id,

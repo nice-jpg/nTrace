@@ -324,7 +324,24 @@ class TraceStorage:
                 and raw_data.get("trace_boundary") == "user_input"
             )
             parent = None
-            if not starts_user_turn:
+            reference = raw_data.get("trace_parent") if isinstance(raw_data, dict) else None
+            if not starts_user_turn and isinstance(reference, dict):
+                # Mailbox dispatch is asynchronous: elapsed time cannot establish causality.
+                parent_source = reference.get("trace_id")
+                parent_span = reference.get("span_id")
+                parent_context = None
+                if type(parent_source) is int and 0 < parent_source <= 2**53 - 1:
+                    parent_context = self._connection.execute(
+                        "SELECT root_trace_id, assigned_agent_id FROM trace_contexts WHERE source_trace_id=?",
+                        (parent_source,),
+                    ).fetchone()
+                if parent_context is not None:
+                    parent = {
+                        "trace_id": parent_context["root_trace_id"],
+                        "agent_id": parent_context["assigned_agent_id"],
+                        "span_id": parent_span if type(parent_span) is int and 0 < parent_span <= 2**53 - 1 else None,
+                    }
+            elif not starts_user_turn:
                 candidates = [
                     candidate
                     for candidate in (
@@ -346,7 +363,7 @@ class TraceStorage:
                 activation_order = 1
             else:
                 root_trace_id = int(parent["trace_id"])
-                parent_span_id = int(parent["span_id"])
+                parent_span_id = int(parent["span_id"]) if parent["span_id"] is not None else None
                 parent_agent_id = int(parent["agent_id"])
                 next_agent = self._connection.execute(
                     "SELECT COALESCE(MAX(agent_id), 0) + 1 FROM agents WHERE trace_id=?",
