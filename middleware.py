@@ -154,8 +154,17 @@ class ToolTraceMiddleware(NTraceMiddleware):
     def _start(self, request: ToolCallRequest) -> tuple[int, int | None]:
         self.trace.ensure_binding()
         span_id, parent = self.trace.next_span_id(), self.trace.latest_host_span_id
+        tools = []
+        try:
+            if request.tool is not None:
+                tools = [{"name": request.tool.name, "description": request.tool.description,
+                          "parameters": request.tool.tool_call_schema.model_json_schema()
+                          if not isinstance(request.tool.tool_call_schema, dict) else request.tool.tool_call_schema}]
+        except Exception:
+            # Missing/invalid schema must never prevent the actual tool invocation.
+            pass
         self._send(event_type="start", span_id=span_id, parent_span_id=parent,
-                   tools_called=[json_value(request.tool_call)])
+                   tools_called=[json_value(request.tool_call)], tools=tools)
         return span_id, parent
 
     def wrap_tool_call(self, request: ToolCallRequest,

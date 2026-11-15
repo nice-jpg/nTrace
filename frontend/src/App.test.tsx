@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as api from './api'
-import App, { UserInputsSection, Timeline, outputText, toolCostSlices } from './App'
+import App, { UserInputsSection, Timeline, outputText, toolCostSlices, toolInvocationGroup } from './App'
 import type { TraceDetail, TraceEvent, TraceSpan, TraceSummary } from './types'
 
 vi.mock('./api', () => ({
@@ -231,6 +231,39 @@ describe('trace input details', () => {
     expect(screen.getByText('function_call')).toBeInTheDocument()
     expect(screen.getByText('search')).toBeInTheDocument()
     expect(screen.getByText(/"query": "shop"/)).toBeInTheDocument()
+  })
+
+  it('lists each tool invocation in the round and lazily loads sibling arguments and results', async () => {
+    const base = { ...timelineSpan({ spanId: 2, agentId: 1, parentAgentId: null, parentSpanId: 50,
+      agentName: 'main', activationOrder: 1, second: 0 }), sender: 'tool' as const, tool_name: 'search' }
+    const sibling = { ...base, span_id: 3, tool_name: 'read' }
+    const unrelated = { ...base, span_id: 4, parent_span_id: 60 }
+    const detail: TraceDetail = { trace_id: 1, started_at: base.started_at, updated_at: base.started_at,
+      status: 'running', agent_count: 1, span_count: 3, events: [], spans: [sibling, unrelated, base],
+      agents: [{ agent_id: 1, parent_agent_id: null, agent_name: 'main', activation_order: 1, first_seen_at: base.started_at }] }
+    expect(toolInvocationGroup(base, detail.spans).map(item => item.span_id)).toEqual([2, 3])
+    expect(toolInvocationGroup({ ...base, parent_span_id: null }, detail.spans)).toHaveLength(1)
+    vi.mocked(api.fetchTraces).mockResolvedValue([{ trace_id: 1 }])
+    vi.mocked(api.fetchTrace).mockResolvedValue(detail)
+    vi.mocked(api.fetchSpan).mockImplementation(async (_trace, id) => ({ ...base, span_id: id,
+      tools_called: [{ name: id === 3 ? 'read' : 'search', args: { path: `file-${id}` }, id: 'hidden' }],
+      tool_call_results: [{ content: `result-${id}`, tool_call_id: 'hidden' }] }))
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '#1' }))
+    fireEvent.click((await screen.findAllByTitle(/TOOL/))[0])
+    await waitFor(() => expect(screen.getAllByText('Tool arguments')).toHaveLength(2))
+    expect(screen.getAllByText('Tool result')).toHaveLength(2)
+    expect(screen.getAllByText('Execution status')).toHaveLength(2)
+    const selectedId = vi.mocked(api.fetchSpan).mock.calls[0][1]
+    const otherId = selectedId === 2 ? 3 : 2
+    expect(api.fetchSpan).not.toHaveBeenCalledWith(1, otherId)
+    const section = screen.getByRole('region', { name: `Tool invocation ${otherId}` })
+    fireEvent.click(Array.from(section.querySelectorAll('summary')).find(item => item.textContent === 'Tool arguments')!)
+    await waitFor(() => expect(api.fetchSpan).toHaveBeenCalledWith(1, otherId))
+    expect(await screen.findByText(`path: 未知 = [file-${otherId}]`)).toBeInTheDocument()
+    fireEvent.click(Array.from(section.querySelectorAll('summary')).find(item => item.textContent === 'Tool result')!)
+    expect(await screen.findByText(`result-${otherId}`)).toBeInTheDocument()
+    expect(api.fetchSpan).not.toHaveBeenCalledWith(1, 4)
   })
 
   it.each(['host', 'tool'] as const)('shows only relevant %s details and all three lanes', async (sender) => {

@@ -60,6 +60,8 @@ def test_real_graph_three_stages(asynchronous):
     assert "state" in host["data"] and not host["user_inputs"]
     tool_span = next(span for span in spans if span["sender"] == "tool")
     assert tool_span["tools_called"][0]["args"] == {"value": "hello"}
+    assert tool_span["tools"][0]["name"] == "echo"
+    assert tool_span["tools"][0]["parameters"]["properties"]["value"]["type"] == "string"
     assert tool_span["tool_call_results"][0]["content"] == "hello"
     assert not tool_span["user_inputs"]
     llm = next(span for span in spans if span["sender"] == "llm")

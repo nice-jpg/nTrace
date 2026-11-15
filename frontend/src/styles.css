@@ -236,6 +236,22 @@ body.resizing-stats-panel { cursor: ew-resize; user-select: none; }
 @keyframes detail-loading-pulse { 50% { color: #c2d1e3; background: #0b1929; } }
 .drawer-grid details { min-width: 0; border: 1px solid var(--line); border-radius: 7px; background: #091523; overflow: hidden; }
 .drawer-grid details.wide { grid-column: 1 / -1; }
+.drawer-grid .state-node { margin: 8px; }
+.drawer-grid .state-node summary { text-transform: none; font-size: 13px; letter-spacing: 0; }
+.drawer-grid .state-node summary > span { display: inline-block; max-width: 80%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; font-size: 12px; }
+.state-children { margin: 0 8px 8px 15px; border-left: 1px solid var(--line); padding-left: 8px; }
+.state-leaf { padding: 8px; font-size: 13px; }
+.state-leaf pre { margin: 4px 0; }
+.tool-detail-list { padding: 0 12px 12px; min-width: 0; }
+.tool-invocation { grid-column: 1 / -1; min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 7px; }
+.tool-invocation h3 { margin: 0 0 12px; font-size: 14px; }
+.tool-invocation h3 small { color: #91a4bc; font-weight: 400; }
+.tool-invocation-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 12px; }
+.tool-detail { border-top: 1px solid var(--line); padding-top: 8px; }
+.tool-detail h4 { margin: 4px 0 12px; font-size: 14px; color: #b9d6ed; overflow-wrap: anywhere; }
+.tool-argument { margin-bottom: 10px; border-left: 2px solid #29485f; padding-left: 10px; }
+.tool-argument header { display: flex; gap: 12px; flex-wrap: wrap; font-size: 13px; }
+.tool-argument code { color: #91a4bc; font-size: 12px; }
 .drawer-grid summary { padding: 9px 11px; color: #91a4bc; cursor: pointer; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; }
 .drawer-grid summary > span { margin-left: 6px; padding: 2px 5px; border-radius: 8px; background: #17263a; color: #7086a1; font: 500 9px DM Mono, monospace; }
 .drawer-grid pre { max-height: 180px; margin: 0; padding: 11px; overflow: auto; border-top: 1px solid var(--line); color: #a8bad0; background: #07111e; font: 400 10.5px/1.6 DM Mono, monospace; white-space: pre-wrap; word-break: break-word; }

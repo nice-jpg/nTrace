@@ -1,6 +1,7 @@
 import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import type { EChartsOption } from 'echarts'
+import { StateTree, ToolCalls, ToolResults } from './detailValues'
 import {
   deleteTrace as deleteTraceRequest,
   fetchAgentTokenStatistics,
@@ -424,6 +425,7 @@ export default function App() {
           <DetailDrawer
             key={`${selectedSpan.timeline.trace_id}:${selectedSpan.timeline.span_id}`}
             span={selectedSpan.detail ?? selectedSpan.timeline}
+            toolSpans={detail?.spans ?? []}
             loading={selectedSpan.loading}
             error={selectedSpan.error}
             onLoadDetails={() => void loadSpanDetails(selectedSpan.timeline)}
@@ -1216,8 +1218,9 @@ function TokenLineChart({ title, subtitle, points, color, panelWidth, onSelect }
   )
 }
 
-function DetailDrawer({ span, loading, error, onLoadDetails, onClose }: {
+function DetailDrawer({ span, toolSpans, loading, error, onLoadDetails, onClose }: {
   span: TraceSpan
+  toolSpans: TraceSpan[]
   loading: boolean
   error: string
   onLoadDetails: () => void
@@ -1296,17 +1299,55 @@ function DetailDrawer({ span, loading, error, onLoadDetails, onClose }: {
         <JsonSection title="System prompt" value={span.system_prompt} wide loading={loading} error={error} onOpen={onLoadDetails} />
         <LazyUserInputsSection traceId={span.trace_id} spanId={span.span_id} />
         <JsonSection title="Output" value={outputText(span.output)} loading={loading} error={error} onOpen={onLoadDetails} />
+        <JsonSection title="Tools called" loading={loading} error={error} onOpen={onLoadDetails}><ToolCalls calls={span.tools_called} /></JsonSection>
         <TokenUsageSection usage={span.token_usage ?? {}} loading={loading} error={error} onOpen={onLoadDetails} />
         </>}
-        {span.sender === 'host' && <JsonSection title="Agent state" value={span.data && typeof span.data === 'object' && 'state' in span.data ? span.data.state : span.data} wide loading={loading} error={error} onOpen={onLoadDetails} />}
-        {span.sender === 'tool' && <>
-          <JsonSection title="Tool arguments" value={span.tools_called} loading={loading} error={error} onOpen={onLoadDetails} />
-          <JsonSection title="Tool result" value={span.tool_call_results} loading={loading} error={error} onOpen={onLoadDetails} />
-        </>}
-        {span.sender !== 'host' && <JsonSection title="Execution status" value={span.data} loading={loading} error={error} onOpen={onLoadDetails} />}
+        {span.sender === 'host' && <JsonSection title="Agent state" wide loading={loading} error={error} onOpen={onLoadDetails}><StateTree value={span.data && typeof span.data === 'object' && 'state' in span.data ? span.data.state : span.data} /></JsonSection>}
+        {span.sender === 'tool' && toolInvocationGroup(span, toolSpans).map(item =>
+          <ToolInvocation key={item.span_id} timeline={item} selected={item.span_id === span.span_id ? span : undefined}
+            selectedLoading={loading} selectedError={error} onLoadSelected={onLoadDetails} />)}
+        {span.sender === 'llm' && <JsonSection title="Execution status" value={span.data} loading={loading} error={error} onOpen={onLoadDetails} />}
       </div></DisclosureType.Provider>
     </aside>
   )
+}
+
+export function toolInvocationGroup(selected: TraceSpan, spans: TraceSpan[]): TraceSpan[] {
+  if (selected.parent_span_id == null) return [selected]
+  const group = spans.filter(item => item.sender === 'tool' && item.trace_id === selected.trace_id
+    && item.agent_id === selected.agent_id && item.parent_span_id === selected.parent_span_id
+    && item.span_id !== selected.span_id)
+  return [...group, selected].sort((a, b) => a.started_at.localeCompare(b.started_at) || a.span_id - b.span_id)
+}
+
+function ToolInvocation({ timeline, selected, selectedLoading, selectedError, onLoadSelected }: {
+  timeline: TraceSpan; selected?: TraceSpan; selectedLoading: boolean; selectedError: string; onLoadSelected: () => void
+}) {
+  const [requested, setRequested] = useState(false)
+  const [detail, setDetail] = useState<TraceSpan | null>(null)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    if (!requested || selected) return
+    let cancelled = false
+    setDetail(null)
+    setError('')
+    void fetchSpan(timeline.trace_id, timeline.span_id).then(value => {
+      if (!cancelled) setDetail(value)
+    }).catch(reason => { if (!cancelled) setError(String(reason)) })
+    return () => { cancelled = true }
+  }, [requested, !!selected, timeline.trace_id, timeline.span_id, timeline.ended_at])
+  const span = selected ?? detail ?? timeline
+  const loading = selected ? selectedLoading : !detail && !error
+  const failure = selected ? selectedError : error
+  const onOpen = selected ? onLoadSelected : () => setRequested(true)
+  return <section className="tool-invocation wide" aria-label={`Tool invocation ${timeline.span_id}`}>
+    <h3>{span.tool_name ?? 'Tool'} <small>#{shortId(span.span_id)}</small></h3>
+    <div className="tool-invocation-fields">
+      <JsonSection title="Tool arguments" loading={loading} error={failure} onOpen={onOpen}><ToolCalls calls={span.tools_called} tools={span.tools} showTypes showName={false} /></JsonSection>
+      <JsonSection title="Tool result" loading={loading} error={failure} onOpen={onOpen}><ToolResults results={span.tool_call_results} /></JsonSection>
+      <JsonSection title="Execution status" value={{ status: span.running ? 'running' : span.tool_error ? 'error' : 'complete', ...((span.data && typeof span.data === 'object') ? span.data : {}) }} loading={loading} error={failure} onOpen={onOpen} />
+    </div>
+  </section>
 }
 
 export function UserInputsSection({ inputs, defaultOpen = false }: { inputs: unknown[]; defaultOpen?: boolean }) {
@@ -1499,9 +1540,10 @@ export function outputText(value: unknown): string {
   return ''
 }
 
-function JsonSection({ title, value, wide = false, loading, error, onOpen }: {
+function JsonSection({ title, value, children, wide = false, loading, error, onOpen }: {
   title: string
-  value: unknown
+  value?: unknown
+  children?: ReactNode
   wide?: boolean
   loading: boolean
   error: string
@@ -1516,7 +1558,7 @@ function JsonSection({ title, value, wide = false, loading, error, onOpen }: {
     }}
   >
     <summary>{title}</summary>
-    {open && <SectionContent loading={loading} error={error}><pre>{formatValue(value)}</pre></SectionContent>}
+    {open && <SectionContent loading={loading} error={error}>{children ?? <pre>{formatValue(value)}</pre>}</SectionContent>}
   </details>
 }
 
