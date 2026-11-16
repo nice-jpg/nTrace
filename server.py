@@ -4,31 +4,32 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from contextlib import asynccontextmanager
-from datetime import datetime
 import gzip
 import io
 import json
 import logging
 import os
+import sqlite3
+import zlib
+from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
-import zlib
 from uuid import uuid4
 
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
-from pydantic import field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from starlette.concurrency import run_in_threadpool
 
-from .ids import MAX_SAFE_INTEGER
-from .storage import TraceStorage
-from .snapshots import MissingSnapshot
 from .diagnostics import event_ids, exception_detail, stack_frames, validation_errors
+from .ids import MAX_SAFE_INTEGER
+from .snapshots import MissingSnapshot
+from .storage import TraceStorage
 
 LOGGER = logging.getLogger("nTrace.server")
 
@@ -74,13 +75,19 @@ class EventRoute(APIRoute):
             request_id = uuid4().hex
             try:
                 return await handler(decoded)
-            except (RequestValidationError, HTTPException) as error:
-                status = 422 if isinstance(error, RequestValidationError) else error.status_code
+            except (RequestValidationError, HTTPException, sqlite3.Error) as error:
+                status = 422 if isinstance(error, RequestValidationError) else (
+                    error.status_code if isinstance(error, HTTPException) else 500
+                )
                 detail = {"request_id": request_id, "error_type": type(error).__name__}
                 if isinstance(error, RequestValidationError):
                     detail["validation_errors"] = validation_errors(error.errors())
-                elif isinstance(error.detail, dict):
+                elif isinstance(error, HTTPException) and isinstance(error.detail, dict):
                     detail.update(error.detail)
+                elif isinstance(error, sqlite3.Error):
+                    code = getattr(error, "sqlite_errorname", None)
+                    if isinstance(code, str):
+                        detail["sqlite_errorname"] = code
                 cause = error.__cause__ or error
                 packet = getattr(decoded, "_json", None)
                 events = packet.get("events", [packet]) if isinstance(packet, dict) else []
@@ -94,7 +101,7 @@ class EventRoute(APIRoute):
                     json.dumps(detail), json.dumps(stack_frames(cause)),
                 )
                 # Retain existing plain HTTP error responses; validation errors are sanitized.
-                response = detail if isinstance(error, RequestValidationError) or isinstance(error.detail, dict) else error.detail
+                response = error.detail if isinstance(error, HTTPException) and not isinstance(error.detail, dict) else detail
                 return JSONResponse(status_code=status, content={"detail": response},
                                     headers={"X-NTrace-Request-ID": request_id})
 
@@ -240,15 +247,21 @@ def create_app(
     async def receive_events(packet: EventPacket | TraceEvent) -> dict[str, int]:
         models = packet.events if isinstance(packet, EventPacket) else [packet]
         events = [model.model_dump(mode="json") for model in models]
-        stored = storage.put_events(events)
+        try:
+            stored = await run_in_threadpool(storage.put_events, events)
+        except (ValueError, TypeError, RecursionError) as error:
+            raise HTTPException(422, exception_detail(error)) from error
         for event in stored:
-            await stream.broadcast({"kind": "event.created", "event": _timeline_event(event)})
+            await stream.broadcast(event if event.get("kind") == "state_commits_updated"
+                                   else {"kind": "event.created", "event": _timeline_event(event)})
         return {"accepted": len(events), "stored": len(stored)}
 
     @events_router.post("/api/v1/snapshot-events")
+    @events_router.post("/api/v1/state-observations")
     async def receive_snapshots(packet: SnapshotPacket) -> dict[str, int]:
         try:
-            stored = storage.put_snapshot_events(
+            stored = await run_in_threadpool(
+                storage.put_snapshot_events,
                 packet.events, packet.objects,
                 lambda event: TraceEvent.model_validate(event).model_dump(mode="json"),
             )
@@ -257,10 +270,44 @@ def create_app(
         except (ValueError, TypeError, RecursionError) as error:
             raise HTTPException(422, exception_detail(error)) from error
         for event in stored:
-            await stream.broadcast({"kind": "event.created", "event": _timeline_event(event)})
+            await stream.broadcast(event if event.get("kind") == "state_commits_updated"
+                                   else {"kind": "event.created", "event": _timeline_event(event)})
         return {"accepted": len(packet.events), "stored": len(stored)}
 
     app.include_router(events_router)
+
+    @app.get("/api/v1/traces/{trace_id}/spans/{host_span_id}/state-commits")
+    def state_commits(trace_id: int, host_span_id: int, cursor: int = Query(0, ge=0),
+                      limit: int = Query(50, ge=1, le=100)) -> dict:
+        return storage.get_state_commits(trace_id, host_span_id, cursor, limit)
+
+    @app.get("/api/v1/traces/{trace_id}/state-commits/{observation_id}/changes")
+    def state_changes(trace_id: int, observation_id: int, cursor: int = Query(-1, ge=-1),
+                      limit: int = Query(100, ge=1, le=100)) -> dict:
+        result = storage.get_state_changes(trace_id, observation_id, cursor, limit)
+        if result is None:
+            raise HTTPException(404, "State observation not found")
+        return result
+
+    @app.get("/api/v1/traces/{trace_id}/spans/{host_span_id}/state-commits/{observation_id}")
+    def state_observation(trace_id: int, host_span_id: int, observation_id: int) -> dict:
+        try:
+            result = storage.get_state_observation(trace_id, host_span_id, observation_id)
+        except MissingSnapshot as error:
+            raise HTTPException(404, "State snapshot unavailable") from error
+        if result is None:
+            raise HTTPException(404, "State snapshot unavailable")
+        return result
+
+    @app.get("/api/v1/traces/{trace_id}/state-commits/{observation_id}/changes/{ordinal}/{side}")
+    def state_value(trace_id: int, observation_id: int, ordinal: int, side: Literal["before", "after"],
+                    offset: int = Query(0, ge=0), limit: int = Query(4096, ge=1, le=16384)) -> dict:
+        try:
+            value = storage.get_state_value(trace_id, observation_id, ordinal, side)
+        except KeyError as error:
+            raise HTTPException(404, "State value not found") from error
+        encoded = json.dumps(value, ensure_ascii=False, indent=2)
+        return {"text": encoded[offset:offset + limit], "next_cursor": offset + limit if offset + limit < len(encoded) else None}
 
     @app.get("/api/v1/traces")
     async def list_traces(

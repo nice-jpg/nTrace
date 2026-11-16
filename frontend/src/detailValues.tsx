@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
+import { alignList, listChangeMask } from './listDiff'
 
 function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
@@ -9,16 +10,121 @@ function display(value: unknown): string {
   return typeof value === 'string' ? value : JSON.stringify(value, null, 2)
 }
 
-export function StateTree({ value, label = 'state' }: { value: unknown; label?: string }) {
-  const [open, setOpen] = useState(false)
-  if (value === null || typeof value !== 'object') return <div className="state-leaf"><b>{label}</b><pre>{display(value)}</pre></div>
+export type StateChanges = Record<string, { existed: boolean; before: unknown }>
+const pointer = (parent: string, key: string) => parent + '/' + key.replaceAll('~', '~0').replaceAll('/', '~1')
+const decodeKey = (key: string) => key.replaceAll('~1', '/').replaceAll('~0', '~')
+
+export function StateTree({ value, changes, remember = false }: {
+  value: unknown; changes?: StateChanges; remember?: boolean
+}) {
+  const { removedCandidates, branchChanges, lists } = useMemo(() => {
+    const parents = new Map<string, string[]>()
+    const branches = new Map<string, number>()
+    const lists = new Map<string, ReturnType<typeof alignList>>()
+    for (const [path, change] of Object.entries(changes ?? {})) {
+      const parts = path.slice(1).split('/')
+      let current: unknown = value
+      let present = true
+      for (const part of parts) {
+        const name = decodeKey(part)
+        if (current === null || typeof current !== 'object' || !Object.hasOwn(current, name)) {
+          present = false
+          break
+        }
+        current = (current as Record<string, unknown>)[name]
+      }
+      if ((!present && !change.existed) || (present && change.existed &&
+          JSON.stringify(current) === JSON.stringify(change.before))) continue
+      const rows = present && change.existed && Array.isArray(current) && Array.isArray(change.before)
+        ? alignList(change.before, current) : null
+      if (rows) lists.set(path, rows)
+      const mask = rows ? listChangeMask(rows) : !present ? 2 : change.existed ? 4 : 1
+      if (!mask) continue
+      for (let slash = path.lastIndexOf('/'); slash >= 0; slash = path.lastIndexOf('/', slash - 1)) {
+        const parent = path.slice(0, slash)
+        branches.set(parent, (branches.get(parent) ?? 0) | mask)
+        if (slash === 0) break
+      }
+      if (!change.existed) continue
+      const slash = path.lastIndexOf('/')
+      if (slash < 0) continue
+      const parent = path.slice(0, slash)
+      const keys = parents.get(parent) ?? []
+      keys.push(decodeKey(path.slice(slash + 1)))
+      parents.set(parent, keys)
+    }
+    return { removedCandidates: parents, branchChanges: branches, lists }
+  }, [changes, value])
+  return <StateNode label="state" path="" value={value} remember={remember} changes={changes} candidates={removedCandidates} branches={branchChanges} lists={lists} />
+}
+
+function StateNode({ value, label, path, remember, changes, candidates, branches, lists, tone, itemBefore }: {
+  value: unknown; label: string; path: string; remember: boolean; changes?: StateChanges
+  candidates?: Map<string, string[]>; tone?: 'added' | 'removed'
+  branches?: Map<string, number>
+  lists?: Map<string, ReturnType<typeof alignList>>
+  itemBefore?: { value: unknown }
+}) {
+  const key = `ntrace:agent-state:node:${path}`
+  const [open, setOpen] = useState(() => {
+    try {
+      const saved = remember ? sessionStorage.getItem(key) : null
+      if (saved !== null) return saved === 'true'
+    } catch { /* Storage may be disabled. */ }
+    return path === '' && !!changes
+  })
+  const change = itemBefore ? { existed: true, before: itemBefore.value }
+    : changes && Object.hasOwn(changes, path) ? changes[path] : undefined
+  const listBefore = Array.isArray(value) && Array.isArray(change?.before) ? change.before : null
+  const listRows = useMemo(() => lists?.get(path) ??
+    (listBefore && Array.isArray(value) ? alignList(listBefore, value) : null), [lists, path, listBefore, value])
+  const updated = !listRows && !!change?.existed && JSON.stringify(change.before) !== JSON.stringify(value)
+  const style = tone ?? (change && !change.existed ? 'added' : undefined)
+  const className = updated ? ' state-value-updated' : style ? ` state-value-${style}` : ''
+  const indicators = listRows ? listChangeMask(listRows) : branches?.get(path) ?? 0
+  const comparison = (before: string, after: string) => <span className="state-update-pair">
+    <code className="state-update-old">{before}</code><span aria-hidden="true">→</span><code className="state-update-new">{after}</code>
+  </span>
+  if (value === null || typeof value !== 'object') return <div className={`state-leaf${className}`}><b>{label}</b>
+    {updated ? comparison(display(change?.before), display(value)) : <code>{display(value)}</code>}</div>
   const entries = Object.entries(value)
-  const preview = `${Array.isArray(value) ? '[' : '{'} ${entries.slice(0, 6).map(([key, item]) =>
-    `${key}: ${item !== null && typeof item === 'object' ? (Array.isArray(item) ? '[…]' : '{…}') : display(item).slice(0, 80)}`
-  ).join(', ')}${entries.length > 6 ? ', …' : ''} ${Array.isArray(value) ? ']' : '}'}`
-  return <details className="state-node" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary><b>{label}</b><span title={preview}>{preview}</span></summary>
-    {open && <div className="state-children">{entries.map(([key, item]) => <StateTree key={key} label={key} value={item} />)}</div>}
+  const preview = Array.isArray(value) ? '[...]' : `{ ${entries.slice(0, 6).map(([name, item]) =>
+    `${name}: ${item !== null && typeof item === 'object' ? (Array.isArray(item) ? '[...]' : '{…}') : display(item).slice(0, 80)}`
+  ).join(', ')}${entries.length > 6 ? ', …' : ''} }`
+  return <details className={`state-node${className}`} open={open} onToggle={event => {
+    const next = event.currentTarget.open
+    setOpen(next)
+    if (remember) {
+      try { sessionStorage.setItem(key, String(next)) } catch { /* Storage may be disabled. */ }
+    }
+  }}>
+    <summary><b>{label}</b>{updated ? comparison(
+      Array.isArray(change?.before) ? '[...]' : change?.before && typeof change.before === 'object' ? '{…}' : display(change?.before),
+      Array.isArray(value) ? '[...]' : '{…}',
+    ) : <span title={preview}>{preview}</span>}
+      {!!indicators && <i className={`state-diff-indicator diff-${indicators}`} aria-label={`Contains ${
+        [indicators & 1 ? 'additions' : '', indicators & 2 ? 'removals' : '', indicators & 4 ? 'updates' : '']
+          .filter(Boolean).join(' and ')
+      }`} role="img" />}
+    </summary>
+    {open && <div className="state-children">
+      {updated && <pre className="state-update-old" aria-label="Previous value">{display(change?.before)}</pre>}
+      {listRows && listBefore && Array.isArray(value) ? listRows.map(row => {
+        if (row.afterIndex === undefined) {
+          const index = row.beforeIndex!
+          return <StateNode key={`removed-${index}`} label={String(index)} value={listBefore[index]}
+            path={`${path}/~removed-${index}`} remember={remember} tone="removed" />
+        }
+        const index = row.afterIndex
+        return <StateNode key={index} label={String(index)} value={value[index]} path={pointer(path, String(index))}
+          remember={remember} tone={row.kind === 'added' ? 'added' : style}
+          itemBefore={row.kind === 'updated' ? { value: listBefore[row.beforeIndex!] } : undefined} />
+      }) : entries.map(([name, item]) => <StateNode key={name} label={name} value={item} path={pointer(path, name)}
+        remember={remember} changes={changes} candidates={candidates} branches={branches} lists={lists} tone={style} />)}
+      {candidates?.get(path)?.filter(name => !Object.hasOwn(value, name)).map(name =>
+        <StateNode key={name} label={name} value={changes?.[pointer(path, name)].before}
+          path={pointer(path, name)} remember={remember} tone="removed" />)}
+    </div>}
   </details>
 }
 

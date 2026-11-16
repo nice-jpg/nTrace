@@ -86,10 +86,12 @@ export function openTraceStream(
       const reconnected = retry > 0
       retry = 0
       onReady(reconnected)
+      if (reconnected) window.dispatchEvent(new CustomEvent('ntrace:state-commits'))
     }
     socket.onmessage = (message) => {
       const payload = JSON.parse(message.data)
       if (payload.kind === 'event.created') onEvent(payload.event)
+      if (payload.kind === 'state_commits_updated') window.dispatchEvent(new CustomEvent('ntrace:state-commits', { detail: payload }))
       if (payload.kind === 'trace.deleted') onDeleted(payload.trace_id)
       if (payload.kind === 'trace.updated') onUpdated(payload.trace)
     }

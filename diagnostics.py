@@ -55,7 +55,7 @@ def response_detail(error):
         if isinstance(detail, list):
             result["validation_errors"] = validation_errors(detail)
         elif isinstance(detail, dict):
-            for key in ("error_type", "request_id"):
+            for key in ("error_type", "request_id", "sqlite_errorname"):
                 value = detail.get(key)
                 if isinstance(value, str) and value.replace("_", "").isalnum():
                     result[key] = value[:80]

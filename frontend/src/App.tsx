@@ -1,7 +1,8 @@
 import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import type { EChartsOption } from 'echarts'
-import { StateTree, ToolCalls, ToolResults } from './detailValues'
+import HostStateExplorer from './HostStateExplorer'
+import { ToolCalls, ToolResults } from './detailValues'
 import {
   deleteTrace as deleteTraceRequest,
   fetchAgentTokenStatistics,
@@ -1302,7 +1303,10 @@ function DetailDrawer({ span, toolSpans, loading, error, onLoadDetails, onClose 
         <JsonSection title="Tools called" loading={loading} error={error} onOpen={onLoadDetails}><ToolCalls calls={span.tools_called} /></JsonSection>
         <TokenUsageSection usage={span.token_usage ?? {}} loading={loading} error={error} onOpen={onLoadDetails} />
         </>}
-        {span.sender === 'host' && <JsonSection title="Agent state" wide loading={loading} error={error} onOpen={onLoadDetails}><StateTree value={span.data && typeof span.data === 'object' && 'state' in span.data ? span.data.state : span.data} /></JsonSection>}
+        {span.sender === 'host' && <JsonSection title="Agent state" wide loading={loading} error={error} onOpen={onLoadDetails}>
+          <HostStateExplorer traceId={span.trace_id} hostId={span.span_id}
+            state={span.data && typeof span.data === 'object' && 'state' in span.data ? span.data.state : span.data} />
+        </JsonSection>}
         {span.sender === 'tool' && toolInvocationGroup(span, toolSpans).map(item =>
           <ToolInvocation key={item.span_id} timeline={item} selected={item.span_id === span.span_id ? span : undefined}
             selectedLoading={loading} selectedError={error} onLoadSelected={onLoadDetails} />)}

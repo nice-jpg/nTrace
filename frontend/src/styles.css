@@ -236,12 +236,36 @@ body.resizing-stats-panel { cursor: ew-resize; user-select: none; }
 @keyframes detail-loading-pulse { 50% { color: #c2d1e3; background: #0b1929; } }
 .drawer-grid details { min-width: 0; border: 1px solid var(--line); border-radius: 7px; background: #091523; overflow: hidden; }
 .drawer-grid details.wide { grid-column: 1 / -1; }
+.drawer-grid details.wide:has(> .host-state-explorer) { overflow: visible; }
+.host-state-explorer { grid-template-columns: minmax(140px, 28%) minmax(0, 1fr); align-items: start; font: 400 11px/1.65 DM Mono, monospace; color: #b9c9da; }
+.middleware-directory { position: sticky; top: 0; z-index: 1; }
+.middleware-directory-body { padding: 8px; max-height: min(330px, 35vh); overflow-y: auto; }
+.middleware-directory h4 { margin: 10px 0 4px; padding: 5px 6px; border-top: 1px solid var(--line); border-radius: 4px; background: #102436; font: inherit; font-weight: 700; color: #b9d5ee; overflow-wrap: anywhere; }
+.middleware-directory h4 > span { margin-inline-end: 6px; }
+.middleware-directory button { display: block; width: 100%; padding: 5px 7px; color: inherit; text-align: left; font: inherit; border: 1px solid transparent; border-radius: 4px; background: transparent; overflow-wrap: anywhere; cursor: pointer; }
+.middleware-directory button:not(:disabled):is(:hover, [aria-pressed="true"]) { background: #112a3a; border-color: #29485f; }
+.middleware-directory button:disabled { color: #718398; cursor: default; }
+.state-pending { margin: 8px; }
 .drawer-grid .state-node { margin: 8px; }
-.drawer-grid .state-node summary { text-transform: none; font-size: 13px; letter-spacing: 0; }
-.drawer-grid .state-node summary > span { display: inline-block; max-width: 80%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; font-size: 12px; }
+.drawer-grid .state-node summary { text-transform: none; font: inherit; color: inherit; letter-spacing: 0; }
+.drawer-grid .state-node summary > span { display: inline-block; max-width: 75%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; font: inherit; }
 .state-children { margin: 0 8px 8px 15px; border-left: 1px solid var(--line); padding-left: 8px; }
-.state-leaf { padding: 8px; font-size: 13px; }
-.state-leaf pre { margin: 4px 0; }
+.state-leaf { padding: 3px 8px; display: flex; align-items: baseline; gap: 10px; overflow-wrap: anywhere; border-radius: 4px; }
+.state-leaf b { flex: 0 1 auto; }
+.state-leaf code { min-width: 0; font: inherit; white-space: pre-wrap; }
+.state-leaf.state-value-added, .state-node.state-value-added > summary { color: #a5f5c7; background: #174332; font-weight: 700; box-shadow: inset 3px 0 #56d98c; }
+.state-leaf.state-value-removed, .state-node.state-value-removed > summary { color: #ffd1d6; background: #512634; text-decoration: line-through; box-shadow: inset 3px 0 #ff7887; }
+.state-diff-indicator { display: inline-block; width: 10px; height: 10px; margin-left: 8px; border-radius: 3px; background: #56d98c; vertical-align: middle; }
+.state-diff-indicator.diff-2 { background: #ff7887; }
+.state-diff-indicator.diff-3 { background: linear-gradient(90deg, #ff7887 50%, #56d98c 50%); }
+.state-diff-indicator:is(.diff-4, .diff-5, .diff-6, .diff-7) { background: #efca76; }
+.state-leaf.state-value-updated, .state-node.state-value-updated > summary { background: #372d20; box-shadow: inset 3px 0 #efca76; }
+.state-update-pair { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.drawer-grid .state-node summary > .state-update-pair { display: inline-flex; white-space: normal; }
+.state-update-old { color: #ffd1d6; text-decoration: line-through; }
+.state-update-new { color: #a5f5c7; font-weight: 700; }
+.drawer-grid pre.state-update-old { color: #ffd1d6; }
+.drawer-grid .state-node:is(.state-value-added, .state-value-removed) > summary > span { color: inherit; }
 .tool-detail-list { padding: 0 12px 12px; min-width: 0; }
 .tool-invocation { grid-column: 1 / -1; min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 7px; }
 .tool-invocation h3 { margin: 0 0 12px; font-size: 14px; }

@@ -1,8 +1,29 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, describe, expect, it } from 'vitest'
 import { StateTree, ToolCalls, ToolResults, toolResultContents } from './detailValues'
+import { alignList } from './listDiff'
+
+afterEach(cleanup)
 
 describe('detail values', () => {
+  it('marks only the appended list element as added', async () => {
+    render(<StateTree value={{ items: ['existing', 'appended'] }}
+      changes={{ '/items': { existed: true, before: ['existing'] } }} />)
+    const list = screen.getByText('items', { selector: 'summary b' }).closest('details')!
+    expect(list).not.toHaveClass('state-value-updated')
+    fireEvent.click(screen.getByText('items', { selector: 'summary b' }))
+    expect(await screen.findByText('appended', { selector: '.state-value-added code' })).toBeInTheDocument()
+    expect(screen.getByText('existing', { selector: '.state-leaf code' }).closest('.state-leaf')).not.toHaveClass('state-value-added')
+  })
+
+  it('aligns middle insertions and deletions without treating shifted items as updates', () => {
+    expect(alignList(['a', 'b', 'c'], ['a', 'x', 'b', 'c']).map(row => row.kind))
+      .toEqual(['same', 'added', 'same', 'same'])
+    expect(alignList(['a', 'b', 'c'], ['a', 'c']).map(row => row.kind))
+      .toEqual(['same', 'removed', 'same'])
+    expect(alignList(['a', 'b', 'c'], ['a', 'x', 'c']).map(row => row.kind))
+      .toEqual(['same', 'updated', 'same'])
+  })
   it('hides the repeated name in arguments but preserves it in LLM calls', () => {
     const calls = [{ name: 'search', args: { query: 'hello' } }]
     const { rerender } = render(<ToolCalls calls={calls} showTypes showName={false} />)

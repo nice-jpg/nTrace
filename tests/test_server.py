@@ -2,11 +2,64 @@ from __future__ import annotations
 
 import gzip
 import json
+import sqlite3
 
 from fastapi.testclient import TestClient
 
 from nTrace.server import create_app
+from nTrace.snapshots import encode_events
 from nTrace.tests.test_storage import event
+
+
+def test_host_end_batch_upgrades_legacy_state_windows(tmp_path):
+    database = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.executescript("""
+            CREATE TABLE middleware_state_windows (
+                trace_id INTEGER, host_span_id INTEGER, agent_id INTEGER, revision INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(trace_id, host_span_id)
+            );
+            CREATE TABLE middleware_state_commits (
+                observation_id INTEGER PRIMARY KEY, trace_id INTEGER, host_span_id INTEGER,
+                sequence INTEGER, metadata TEXT, change_count INTEGER
+            );
+            CREATE TABLE middleware_state_changes (
+                observation_id INTEGER, ordinal INTEGER, path TEXT, operation TEXT, before_ref TEXT, after_ref TEXT,
+                PRIMARY KEY(observation_id, ordinal)
+            );
+            INSERT INTO middleware_state_windows VALUES (101, 201, 1, 3);
+            INSERT INTO middleware_state_commits VALUES (301, 101, 201, 1, '{}', 1);
+            INSERT INTO middleware_state_changes VALUES (301, 0, '/legacy', 'new', NULL, NULL);
+        """)
+    app = create_app(database_path=database, static_dir=tmp_path / "missing")
+    end = event("end", data={"state_window_status": "complete", "state": {"probe": 1}})
+    model = event(sender="llm", span_id=202, parent_span_id=201)
+    events, objects = encode_events([end, model])
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post("/api/v1/snapshot-events", json={
+            "snapshot_version": 1, "events": events, "objects": objects,
+        })
+        assert response.status_code == 200, response.text
+        window = client.get("/api/v1/traces/101/spans/201/state-commits").json()
+        assert window["status"] == "complete"
+        assert window["revision"] == 4
+        changes = client.get("/api/v1/traces/101/state-commits/301/changes")
+        assert changes.json()["items"][0]["path"] == "/legacy"
+
+
+def test_sqlite_upload_error_returns_sanitized_request_id(tmp_path, monkeypatch, caplog):
+    def reject(*args):
+        raise sqlite3.OperationalError("private database context")
+
+    monkeypatch.setattr("nTrace.storage.TraceStorage.put_events", reject)
+    app = create_app(database_path=tmp_path / "server.sqlite3", static_dir=tmp_path / "missing")
+    with TestClient(app) as client:
+        response = client.post("/api/v1/events", json=event())
+    assert response.status_code == 500
+    request_id = response.headers["X-NTrace-Request-ID"]
+    assert response.json()["detail"] == {"request_id": request_id, "error_type": "OperationalError"}
+    assert request_id in caplog.text
+    assert "private database context" not in response.text + caplog.text
 
 
 def test_time_range_endpoints_validate_bounds(tmp_path):

@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import atexit
-from collections import OrderedDict
 import gzip
-from functools import lru_cache
 import json
 import logging
 import math
@@ -13,12 +11,14 @@ import os
 import queue
 import threading
 import time
+from collections import OrderedDict
+from functools import lru_cache
 from typing import Any
 from urllib import request
 from urllib.error import HTTPError, URLError
 
-from .snapshots import encode_events, image_paths
 from .diagnostics import event_ids, response_detail
+from .snapshots import encode_events, image_paths
 
 LOGGER = logging.getLogger("nTrace.client")
 MAX_BATCH_BYTES = 512 * 1024
@@ -133,6 +133,14 @@ class NTraceClient:
                     self._queue.task_done()
 
     def _post(self, events: list[dict[str, Any]], *, _restore: bool = False) -> bool:
+        def is_observation(event: dict) -> bool:
+            data = event.get("data")
+            return isinstance(data, dict) and "middleware_state" in data
+
+        observation = is_observation(events[0])
+        if any(is_observation(event) != observation for event in events):
+            return self._split_post(events)
+        endpoint = "state-observations" if observation else None
         try:
             events = image_paths(events)
             encoded, objects = encode_events(events)
@@ -164,7 +172,7 @@ class NTraceClient:
             started = time.monotonic()
             try:
                 req = request.Request(
-                    f"{self.server_url}/api/v1/{'snapshot-events' if objects else 'events'}",
+                    f"{self.server_url}/api/v1/{endpoint or ('snapshot-events' if objects else 'events')}",
                     data=body,
                     headers=headers,
                     method="POST",
@@ -194,7 +202,7 @@ class NTraceClient:
                     recovered = self._recover_host_timing(events[0], f"HTTP_{status}")
                     if recovered is not None:
                         return recovered
-                if status in {413, 422} or attempt >= self.max_retries:
+                if status in {413, 422} or (observation and status == 404) or attempt >= self.max_retries:
                     self.dropped_events += len(events)
                     reason = error.reason if isinstance(error, URLError) else error
                     LOGGER.warning(
@@ -226,7 +234,8 @@ class NTraceClient:
         )
         # Keep all timing/identity fields and routing markers; never invent another timestamp or ID.
         fallback = {**event, "data": {key: data[key] for key in
-                    ("session_id", "trace_boundary", "model_skipped") if key in data}}
+                    ("session_id", "trace_boundary", "model_skipped", "state_window_status", "trace_parent")
+                    if key in data}}
         fallback["data"].update(state_omitted=True, state_error=reason)
         return self._post([fallback])
 

@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
 import json
 import re
-from pathlib import Path
 import sqlite3
 import threading
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from .snapshots import MissingSnapshot, digest, encode_events, resolve_event
+from .state_storage import MiddlewareStateStore, validate_observation
 
 
 def tool_display(event: dict[str, Any]) -> dict[str, Any]:
@@ -47,6 +48,7 @@ class TraceStorage:
             self._connection.execute("PRAGMA journal_mode=WAL")
             self._connection.execute("PRAGMA foreign_keys=ON")
             self._create_schema()
+            self.middleware_states = MiddlewareStateStore(self._connection)
 
     def close(self) -> None:
         with self._lock:
@@ -189,6 +191,9 @@ class TraceStorage:
         stored: list[dict[str, Any]] = []
         with self._lock, self._connection:
             for raw_event in events:
+                is_observation = isinstance(raw_event.get("data"), dict) and "middleware_state" in raw_event["data"]
+                if is_observation:
+                    validate_observation(raw_event)
                 event = self._contextualize_event(raw_event)
                 event.update(tool_display(event))
                 trace_id = int(event["trace_id"])
@@ -248,6 +253,11 @@ class TraceStorage:
                     "INSERT OR IGNORE INTO trace_snapshots VALUES (?, ?)",
                     [(trace_id, key) for key in objects],
                 )
+                if is_observation:
+                    notice = self.middleware_states.put(event)
+                    if notice is not None:
+                        stored.append(notice)
+                    continue
                 cursor = self._connection.execute(
                     """
                     INSERT INTO events(
@@ -272,7 +282,31 @@ class TraceStorage:
                 )
                 if cursor.rowcount:
                     stored.append(event)
+                    data = event.get("data")
+                    if event["sender"] == "host" and event["type"] == "end" and isinstance(data, dict):
+                        status = data.get("state_window_status")
+                        if status in ("complete", "terminal", "model_skipped"):
+                            if isinstance(data.get("state"), dict):
+                                self.middleware_states.commit_baseline(event)
+                            stored.append(self.middleware_states.update_window(trace_id, event["span_id"],
+                                                                             event["agent_id"], status))
         return stored
+
+    def get_state_commits(self, trace_id: int, host_id: int, cursor: int, limit: int) -> dict:
+        with self._lock:
+            return self.middleware_states.commits(trace_id, host_id, cursor, limit)
+
+    def get_state_changes(self, trace_id: int, observation_id: int, cursor: int, limit: int) -> dict | None:
+        with self._lock:
+            return self.middleware_states.changes(trace_id, observation_id, cursor, limit, self._snapshot)
+
+    def get_state_observation(self, trace_id: int, host_id: int, observation_id: int) -> dict | None:
+        with self._lock:
+            return self.middleware_states.observation(trace_id, host_id, observation_id, self._snapshot)
+
+    def get_state_value(self, trace_id: int, observation_id: int, ordinal: int, side: str) -> Any:
+        with self._lock:
+            return self.middleware_states.value(trace_id, observation_id, ordinal, side, self._snapshot)
 
     def _snapshot(self, key: str) -> Any:
         row = self._connection.execute("SELECT payload_json FROM snapshots WHERE snapshot_id=?", (key,)).fetchone()

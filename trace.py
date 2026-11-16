@@ -87,6 +87,10 @@ class NTrace:
         self._latest_host_span_id = span_id
         return binding, span_id
 
+    @property
+    def active_host_span_id(self) -> int | None:
+        return self._active_host_span_id
+
     def finish_host_span(self) -> tuple[TraceBinding, int] | None:
         binding = self._binding
         span_id = self._active_host_span_id

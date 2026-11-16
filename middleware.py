@@ -6,7 +6,13 @@ from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from langchain.agents.middleware.types import AgentMiddleware, AgentState, ModelRequest, ModelResponse, ToolCallRequest
+from langchain.agents.middleware.types import (
+    AgentMiddleware,
+    AgentState,
+    ModelRequest,
+    ModelResponse,
+    ToolCallRequest,
+)
 from langchain_core.messages import BaseMessage, ToolMessage
 from langgraph.types import Command
 
@@ -45,6 +51,7 @@ class NTraceMiddleware(AgentMiddleware, ABC):
 
 class LLMTraceMiddleware(NTraceMiddleware):
     sender: str = "llm"
+    host_boundary: HostTraceMiddleware | None = None
 
     def wrap_model_call(
         self,
@@ -79,6 +86,8 @@ class LLMTraceMiddleware(NTraceMiddleware):
         return response
 
     def _emit_model_start(self, request: ModelRequest, span_id: int) -> None:
+        if self.host_boundary is not None and self.trace.active_host_span_id is not None:
+            self.host_boundary.finish_before_model(request.state)
         binding = self.trace.current_binding
         if binding is None:
             return
@@ -105,6 +114,7 @@ class LLMTraceMiddleware(NTraceMiddleware):
 
 class HostTraceMiddleware(NTraceMiddleware):
     sender: str = "host"
+    defer_model_boundary = False
 
     def before_agent(self, state: AgentState, runtime: Any) -> None:
         binding, span_id = self.trace.begin_host_span()
@@ -115,15 +125,23 @@ class HostTraceMiddleware(NTraceMiddleware):
         self.before_agent(state, runtime)
 
     def before_model(self, state: AgentState, runtime: Any) -> None:
+        if self.defer_model_boundary:
+            if self.trace.active_host_span_id is None:
+                self.before_agent(state, runtime)
+            return
+        self.finish_before_model(state)
+
+    def finish_before_model(self, state: AgentState) -> None:
         host = self.trace.finish_host_span()
         if host is None:
             # Later graph iterations still capture their own pre-model state.
-            self.before_agent(state, runtime)
+            self.before_agent(state, None)
             host = self.trace.finish_host_span()
         assert host is not None
         binding, span_id = host
         self._send(event_type="end", span_id=span_id, parent_span_id=binding.parent_span_id,
-                   data={"state": json_value({key: value for key, value in state.items() if key != "messages"})})
+                   data={"state": json_value({key: value for key, value in state.items() if key != "messages"}),
+                         **({"state_window_status": "complete"} if self.defer_model_boundary else {})})
 
     async def abefore_model(self, state: AgentState, runtime: Any) -> None:
         self.before_model(state, runtime)
@@ -142,7 +160,9 @@ class HostTraceMiddleware(NTraceMiddleware):
         if pending is not None:
             binding, span_id = pending
             self._send(event_type="end", span_id=span_id, parent_span_id=binding.parent_span_id,
-                       data={"state": json_value({key: value for key, value in state.items() if key != "messages"}), "model_skipped": True})
+                       data={"state": json_value({key: value for key, value in state.items() if key != "messages"}),
+                             "model_skipped": True,
+                             **({"state_window_status": "terminal"} if self.defer_model_boundary else {})})
 
     async def aafter_agent(self, state: AgentState, runtime: Any) -> None:
         self.after_agent(state, runtime)
