@@ -92,11 +92,6 @@ export default function HostStateExplorer({ traceId, hostId, state }: {
     </nav>
     <div className="user-input-item state-snapshot">
       <header>Agent state <b>{selected === null ? 'Host snapshot' : commit?.middleware_name}</b></header>
-      {selected === null && !page.loading && !page.error && <p className="state-pending">
-        {firstChanged ? 'Select a middleware to compare its changes.' : page.next_cursor === null
-          ? 'No recorded middleware changes in this Host span.'
-          : 'No changes in the loaded middleware. Load more to continue.'}
-      </p>}
       {current?.snapshot && Object.keys(current.snapshot.changes).length === 0 &&
         <p className="state-pending">No recorded changes in this execution.</p>}
       {commit?.pending_fields?.length ? <p className="state-pending">Awaiting framework merge: {commit.pending_fields.join(', ')}</p> : null}

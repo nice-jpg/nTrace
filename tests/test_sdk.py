@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import pytest
 from langchain_core.tools import StructuredTool
 
 from nTrace import NTrace, createNTraceHostMiddleware, createNTraceLLMMiddleware
@@ -91,7 +92,8 @@ def test_llm_span_links_to_the_latest_host_model_preparation_span() -> None:
     assert client.events[3]["parent_span_id"] == host_span_id
 
 
-def test_model_middleware_captures_actual_request_response_and_usage() -> None:
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_model_middleware_captures_actual_request_response_and_usage(asynchronous: bool) -> None:
     client = MemoryClient()
     trace = NTrace(agent_name="main", client=client)
     middleware = createNTraceLLMMiddleware(trace)
@@ -112,6 +114,7 @@ def test_model_middleware_captures_actual_request_response_and_usage() -> None:
             message(
                 "ai",
                 "answer",
+                additional_kwargs={"reasoning_items": [{"type": "reasoning", "summary": [{"text": "thinking"}]}]},
                 tool_calls=[{"id": "c1", "name": "search", "args": {"q": "x"}}],
                 usage_metadata={"input_tokens": 8, "output_tokens": 5, "total_tokens": 13},
                 response_metadata={},
@@ -121,17 +124,70 @@ def test_model_middleware_captures_actual_request_response_and_usage() -> None:
     )
 
     trace.update(session_id="model-test")
-    returned = middleware.wrap_model_call(request, lambda actual: response)
+    def handler(actual):
+        assert actual is request
+        assert len(client.events) == 1
+        assert client.events[0]["type"] == "start"
+        assert client.events[0]["user_inputs"] == []
+        return response
+
+    async def async_handler(actual):
+        return handler(actual)
+
+    returned = asyncio.run(middleware.awrap_model_call(request, async_handler)) if asynchronous else middleware.wrap_model_call(request, handler)
 
     assert returned is response
     assert [event["sender"] for event in client.events] == ["llm", "llm"]
     assert client.events[0]["tools"] == []
-    assert client.events[0]["user_inputs"] == [
-        {"type": "message", "role": "human", "content": "actual input"}
+    assert client.events[0]["user_inputs"] == []
+    assert client.events[1]["user_inputs"] == [
+        {"type": "message", "role": "human", "content": "actual input"},
+        {"type": "message", "role": "ai", "content": "answer"},
+        {"type": "reasoning", "summary": [{"text": "thinking"}]},
+        {"type": "function_call", "name": "search", "arguments": {"q": "x"}},
     ]
+    assert len(request.messages) == 1  # Do not mutate graph history.
     assert client.events[1]["output"][0]["content"] == "answer"
     assert client.events[1]["token_usage"]["total_tokens"] == 13
     assert client.events[1]["tools_called"][0]["name"] == "search"
+    from nTrace.storage import TraceStorage
+    from nTrace.snapshots import encode_events
+    storage = TraceStorage(":memory:")
+    try:
+        events, objects = encode_events(client.events)
+        storage.put_snapshot_events(events, objects, lambda event: event)
+        page = storage.get_span_user_inputs(trace.trace_id, client.events[0]["span_id"])
+        assert page["items"] == list(reversed(client.events[1]["user_inputs"]))
+    finally:
+        storage.close()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_failed_model_call_sends_request_messages_at_end(asynchronous: bool) -> None:
+    client = MemoryClient()
+    trace = NTrace(agent_name="main", client=client)
+    trace.update(session_id="failed-call")
+    middleware = createNTraceLLMMiddleware(trace)
+    request = SimpleNamespace(messages=[message("human", "input")], system_prompt="s")
+    error = RuntimeError("model unavailable")
+
+    def handler(_):
+        raise error
+
+    async def async_handler(_):
+        raise error
+
+    with pytest.raises(RuntimeError) as caught:
+        if asynchronous:
+            asyncio.run(middleware.awrap_model_call(request, async_handler))
+        else:
+            middleware.wrap_model_call(request, handler)
+    assert caught.value is error
+    start, end = client.events
+    assert start["user_inputs"] == []
+    assert start["span_id"] == end["span_id"]
+    assert end["user_inputs"] == [{"type": "message", "role": "human", "content": "input"}]
+    assert end["data"]["error_type"] == "RuntimeError"
 
 
 def test_async_model_call_is_traced() -> None:
@@ -274,6 +330,26 @@ def test_inputs_keep_message_reasoning_and_function_call_types() -> None:
         },
         {"type": "function_call", "name": "search", "arguments": {"q": "x"}},
     ]
+
+
+def test_inputs_preserve_middleware_identity_and_resolve_tool_names() -> None:
+    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+
+    system = SystemMessage(content="context", response_metadata={"middleware": "PageInputMiddleware"})
+    inputs = user_inputs([
+        HumanMessage(content="hello"), system,
+        AIMessage(content="", tool_calls=[{"id": "call-1", "name": "search", "args": {}}]),
+        ToolMessage(content="result", tool_call_id="call-1"),
+        ToolMessage(content="named", name="read", tool_call_id="call-2"),
+        SystemMessage(content="legacy"),
+    ])
+    assert inputs[1]["source"] == {"id": "PageInputMiddleware", "avatar": "P"}
+    assert inputs[3]["name"] == "search"
+    assert inputs[4]["name"] == "read"
+    assert "source" not in inputs[5]
+    assert system.additional_kwargs == {}  # Display provenance is not model request kwargs.
+    serialized = user_inputs([system.model_dump()])
+    assert serialized == [inputs[1]]
 
 
 def test_host_omits_tool_exchange_and_message_history() -> None:

@@ -1,7 +1,7 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as api from './api'
-import App, { UserInputsSection, Timeline, outputText, toolCostSlices, toolInvocationGroup } from './App'
+import App, { UserInputsSection, LazyUserInputsSection, Timeline, outputText, toolCostSlices, toolInvocationGroup } from './App'
 import type { TraceDetail, TraceEvent, TraceSpan, TraceSummary } from './types'
 
 vi.mock('./api', () => ({
@@ -217,6 +217,123 @@ afterEach(() => {
 })
 
 describe('trace input details', () => {
+  it('reloads an open empty input list when the selected LLM span ends', async () => {
+    const base = timelineSpan({ spanId: 2, agentId: 1, parentAgentId: null, parentSpanId: null,
+      agentName: 'main', activationOrder: 1, second: 0 })
+    const start: TraceSpan = { ...base, sender: 'llm', ended_at: null, duration_ms: null, running: true }
+    const endEvent: TraceEvent = { ...base.start_event!, sender: 'llm', type: 'end',
+      timestamp: '2026-01-01T00:00:01.000Z' }
+    const ended: TraceSpan = { ...start, ended_at: endEvent.timestamp, running: false, duration_ms: 1000 }
+    const trace: TraceDetail = { trace_id: 1, started_at: start.started_at, updated_at: start.started_at,
+      status: 'running', agent_count: 1, span_count: 1, events: [], spans: [start], agents: [{
+        agent_id: 1, parent_agent_id: null, agent_name: 'main', activation_order: 1, first_seen_at: start.started_at,
+      }] }
+    vi.mocked(api.fetchTraces).mockResolvedValue([trace])
+    vi.mocked(api.fetchTrace).mockResolvedValue(trace)
+    vi.mocked(api.fetchSpan).mockResolvedValueOnce(start).mockResolvedValueOnce(ended)
+    vi.mocked(api.fetchUserInputs)
+      .mockResolvedValueOnce({ items: [], offset: 0, limit: 10, total: 0, has_more: false })
+      .mockResolvedValueOnce({ items: [{ type: 'message', role: 'ai', content: 'Latest answer' }],
+        offset: 0, limit: 10, total: 1, has_more: false })
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '#1' }))
+    fireEvent.click(await screen.findByTitle(/LLM/))
+    fireEvent.click(await screen.findByText('User inputs'))
+    expect(await screen.findByText('No user inputs')).toBeInTheDocument()
+    act(() => { vi.mocked(api.openTraceStream).mock.calls.at(-1)![0](endEvent) })
+    expect(await screen.findByText('Latest answer')).toBeInTheDocument()
+    expect(api.fetchUserInputs).toHaveBeenCalledTimes(2)
+    expect(api.fetchUserInputs).toHaveBeenLastCalledWith(1, 2, 0, 10)
+  })
+
+  it('continues past invisible pages using raw offsets and stops on visible content', async () => {
+    vi.mocked(api.fetchUserInputs)
+      .mockResolvedValueOnce({ items: Array.from({ length: 10 }, () => ({ type: 'reasoning', summary: [] })),
+        offset: 0, limit: 10, total: 12, has_more: true })
+      .mockResolvedValueOnce({ items: [{ type: 'reasoning', summary: [{ text: 'Visible thought' }] },
+        { type: 'reasoning', summary: [{ text: '   ' }] }], offset: 10, limit: 10, total: 12, has_more: false })
+    const { container } = render(<LazyUserInputsSection traceId={1} spanId={2} />)
+    expect(api.fetchUserInputs).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByText('User inputs'))
+    expect(await screen.findByText('Visible thought')).toBeInTheDocument()
+    expect(api.fetchUserInputs).toHaveBeenNthCalledWith(1, 1, 2, 0, 10)
+    expect(api.fetchUserInputs).toHaveBeenNthCalledWith(2, 1, 2, 10, 10)
+    expect(api.fetchUserInputs).toHaveBeenCalledTimes(2)
+    expect(container.querySelectorAll('.input-message')).toHaveLength(1)
+  })
+
+  it('shows an empty state after a page of only invisible reasoning', async () => {
+    vi.mocked(api.fetchUserInputs).mockResolvedValueOnce({
+      items: [{ type: 'reasoning', summary: null }], offset: 0, limit: 10, total: 1, has_more: false,
+    })
+    const { container } = render(<LazyUserInputsSection traceId={1} spanId={2} />)
+    fireEvent.click(screen.getByText('User inputs'))
+    expect(await screen.findByText('No user inputs')).toBeInTheDocument()
+    expect(container.querySelector('.input-message')).not.toBeInTheDocument()
+    expect(api.fetchUserInputs).toHaveBeenCalledTimes(1)
+  })
+
+  it('omits reasoning bubbles without visible summary text', () => {
+    const { container } = render(<UserInputsSection defaultOpen inputs={[
+      ...[undefined, null, [], '', ' \n\t ', [{ text: '' }], [{ text: ' \\n\\t' }], [{}]].map(summary =>
+        ({ type: 'reasoning', summary, encrypted_content: 'opaque' })),
+      { type: 'reasoning', summary: [{ text: '' }, { text: 'Visible reasoning' }] },
+      { type: 'message', role: 'human', content: 'hello' },
+    ]} />)
+    expect(container.querySelectorAll('.input-message')).toHaveLength(2)
+    expect(screen.getAllByRole('article', { name: 'reasoning from model' })).toHaveLength(1)
+    expect(screen.getByText('Visible reasoning')).toBeInTheDocument()
+  })
+
+  it('uses chat identities and sides for human, tool, model and middleware messages', () => {
+    render(<UserInputsSection defaultOpen inputs={[
+      { type: 'message', role: 'human', content: 'hello' },
+      { type: 'message', role: 'tool', name: 'search', content: 'result' },
+      { type: 'message', role: 'system', source: { id: 'PageInputMiddleware', avatar: 'P' }, content: 'context' },
+      { type: 'reasoning', summary: [{ text: 'thinking' }] },
+      { type: 'function_call', name: 'search', arguments: { query: 'shop' } },
+      { type: 'message', role: 'assistant', content: [{ type: 'text', text: 'answer' }] },
+      { type: 'message', role: 'system', content: 'legacy context' },
+    ]} />)
+    expect(screen.getByText('answer', { selector: 'pre' })).toBeInTheDocument()
+    for (const [label, avatar] of [
+      ['message · human from human', 'H'], ['message · tool from search', 'S'],
+      ['message · system from PageInputMiddleware', 'P'], ['message · system from system', 'S'],
+    ]) {
+      const row = screen.getByRole('article', { name: label })
+      expect(row).toHaveClass('from-context')
+      expect(row.querySelector('.input-avatar')).toHaveTextContent(avatar)
+      expect(row.lastElementChild).toHaveClass('input-identity')
+    }
+    for (const label of ['reasoning from model', 'function_call from model', 'message · assistant from model']) {
+      const row = screen.getByRole('article', { name: label })
+      expect(row).toHaveClass('from-model')
+      expect(row.querySelector('.input-avatar')).toHaveTextContent('M')
+    }
+  })
+
+  it('shows only duration or tool name on spans without ordinal labels', () => {
+    const base = timelineSpan({ spanId: 42, agentId: 1, parentAgentId: null, parentSpanId: null,
+      agentName: 'main', activationOrder: 1, second: 0 })
+    const spans = [base, { ...base, span_id: 43, sender: 'llm' as const },
+      { ...base, span_id: 44, sender: 'tool' as const, tool_name: 'search' }]
+    const trace: TraceDetail = { trace_id: 1, started_at: base.started_at, updated_at: base.started_at,
+      status: 'completed', agent_count: 1, span_count: 3, events: [], spans, agents: [{
+        agent_id: 1, parent_agent_id: null, agent_name: 'main', activation_order: 1, first_seen_at: base.started_at,
+      }] }
+    const { container } = render(<Timeline trace={trace} selectedAgentId={null} selectedSpanId={null}
+      onSelectAgent={vi.fn()} onSelectSpan={vi.fn()} />)
+    const blocks = container.querySelectorAll('.trace-block')
+    expect(blocks).toHaveLength(3)
+    for (const block of blocks) {
+      expect(block.textContent).not.toContain('#')
+      expect(block.getAttribute('title')).not.toContain('#')
+    }
+    expect(container.querySelector('[data-span-id="44"]')).toHaveTextContent(/^search$/)
+    expect(container.querySelector('[data-span-id="43"] .block-duration')).toBeInTheDocument()
+    expect(container.querySelector('[data-span-id="42"] .block-duration')).toBeInTheDocument()
+  })
+
   it('labels and formats message, reasoning, and function call inputs', () => {
     render(<UserInputsSection defaultOpen inputs={[
       { type: 'message', role: 'human', content: 'hello\nworld' },
@@ -398,7 +515,7 @@ describe('trace input details', () => {
 
     fireEvent.click(screen.getByText(/^User inputs/))
     await waitFor(() => expect(api.fetchUserInputs).toHaveBeenCalledWith(1, 2, 0, 10))
-    expect(await screen.findByText('Input 12')).toBeInTheDocument()
+    expect(await screen.findByText('input-12')).toBeInTheDocument()
     const inputList = container.querySelector('.user-input-list.lazy') as HTMLDivElement
     Object.defineProperties(inputList, {
       scrollHeight: { configurable: true, value: 500 },
@@ -407,7 +524,7 @@ describe('trace input details', () => {
     })
     fireEvent.scroll(inputList)
     await waitFor(() => expect(api.fetchUserInputs).toHaveBeenCalledWith(1, 2, 10, 10))
-    expect(await screen.findByText('Input 01')).toBeInTheDocument()
+    expect(await screen.findByText('input-1')).toBeInTheDocument()
 
     const workspace = container.querySelector('.workspace')
     const drawer = container.querySelector('.detail-drawer')

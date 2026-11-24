@@ -269,6 +269,13 @@ export default function App() {
   useEffect(() => { void refreshTraces('trace') }, [refreshTraces])
   useEffect(() => { void refreshSelected(selectedId) }, [selectedId, refreshSelected])
   useEffect(() => {
+    if (!selectedSpan || detail?.trace_id !== selectedSpan.timeline.trace_id) return
+    const next = detail.spans.find(span => span.span_id === selectedSpan.timeline.span_id)
+    if (!next || next.ended_at === selectedSpan.timeline.ended_at) return
+    spanRequestRef.current += 1
+    setSelectedSpan({ timeline: next, detail: null, loading: false, error: '' })
+  }, [detail, selectedSpan])
+  useEffect(() => {
     if (!selectedSpan || selectedSpan.detail || selectedSpan.loading) return
     void loadSpanDetails(selectedSpan.timeline)
   }, [loadSpanDetails, selectedSpan])
@@ -648,11 +655,6 @@ export function Timeline({ trace, selectedAgentId, selectedSpanId, onSelectAgent
   const childParentIds = useMemo(() => new Set(
     connectorSpans.map((span) => span.parent_span_id!),
   ), [connectorSpans])
-  const eventOrder = useMemo(() => new Map(
-    [...spans]
-      .sort((a, b) => Date.parse(a.started_at) - Date.parse(b.started_at) || a.span_id - b.span_id)
-      .map((span, index) => [span.span_id, index + 1]),
-  ), [spans])
   const zoomAtCenter = useCallback((direction: 'in' | 'out') => {
     const viewport = viewportRef.current
     if (!viewport) return
@@ -819,7 +821,6 @@ export function Timeline({ trace, selectedAgentId, selectedSpanId, onSelectAgent
               pixelsPerMs={pixelsPerMs}
               canvasWidth={canvasWidth}
               viewportWidth={contentViewport}
-              eventOrder={eventOrder}
               childParentIds={childParentIds}
               selectedSpanId={selectedSpanId}
               selectedSpanIds={selectedSpanIds}
@@ -839,7 +840,7 @@ export function Timeline({ trace, selectedAgentId, selectedSpanId, onSelectAgent
   )
 }
 
-function AgentRows({ agent, layout, statsSelected, spans, startMs, timelineEndMs, pixelsPerMs, canvasWidth, viewportWidth, eventOrder, childParentIds, selectedSpanId, selectedSpanIds, onSelectAgent, onSelectSpan, onToggleCollapsed }: {
+function AgentRows({ agent, layout, statsSelected, spans, startMs, timelineEndMs, pixelsPerMs, canvasWidth, viewportWidth, childParentIds, selectedSpanId, selectedSpanIds, onSelectAgent, onSelectSpan, onToggleCollapsed }: {
   agent: AgentSummary
   layout: AgentRowLayout
   statsSelected: boolean
@@ -849,7 +850,6 @@ function AgentRows({ agent, layout, statsSelected, spans, startMs, timelineEndMs
   pixelsPerMs: number
   canvasWidth: number
   viewportWidth: number
-  eventOrder: Map<number, number>
   childParentIds: Set<number>
   selectedSpanId: number | null
   selectedSpanIds: Set<number>
@@ -874,10 +874,9 @@ function AgentRows({ agent, layout, statsSelected, spans, startMs, timelineEndMs
       {!layout.collapsed && (['host', 'llm', 'tool'] as const).map((sender) => (
         <div key={sender} className={`lane lane-${sender}`} style={{ left: LABEL_WIDTH, width: canvasWidth }}>
           <span className="lane-name">{sender}</span>
-          {spans.filter((span) => span.sender === sender).map((span, spanIndex) => {
+          {spans.filter((span) => span.sender === sender).map((span) => {
             const hasChild = childParentIds.has(span.span_id)
             const layout = layoutSpan(span, startMs, timelineEndMs, pixelsPerMs, viewportWidth, hasChild)
-            const order = eventOrder.get(span.span_id) ?? spanIndex + 1
             const cost = sender === 'llm' ? tokenCost(span) : 0
             return (
               <button
@@ -890,11 +889,10 @@ function AgentRows({ agent, layout, statsSelected, spans, startMs, timelineEndMs
                   background: sender === 'llm' ? tokenColor(cost) : undefined,
                 }}
                 onClick={() => onSelectSpan(span)}
-                title={`${sender === 'tool' ? span.tool_name || 'Tool' : `#${order}`} · ${sender.toUpperCase()} · ${formatPreciseTime(span.started_at)} · ${formatDuration(span.duration_ms)}`}
+                title={`${sender === 'tool' ? `${span.tool_name || 'Tool'} · ` : ''}${sender.toUpperCase()} · ${formatPreciseTime(span.started_at)} · ${formatDuration(span.duration_ms)}`}
               >
-                {sender === 'tool' ? <span className="block-title">{span.tool_name || 'Tool'}</span> : <span className="block-order">#{String(order).padStart(2, '0')}</span>}
-                {sender === 'llm' && <span className="block-title">{llmLabel(span)}</span>}
-                <span className="block-duration">{formatDuration(span.duration_ms)}</span>
+                {sender === 'tool' ? <span className="block-title">{span.tool_name || 'Tool'}</span>
+                  : <span className="block-duration">{formatDuration(span.duration_ms)}</span>}
                 {layout.clipped && <b className="clip-mark">//</b>}
               </button>
             )
@@ -1282,7 +1280,7 @@ function DetailDrawer({ span, toolSpans, loading, error, onLoadDetails, onClose 
       <header className="drawer-header">
         <div>
           <span className={`sender-chip ${span.sender}`}>{span.sender}</span>
-          <h2>{span.agent_name} <small>span #{shortId(span.span_id)}</small></h2>
+          <h2>{span.agent_name}</h2>
         </div>
         <div className="drawer-actions">
           <button onClick={() => void copy()}><Icon name="copy" />{copied ? 'Copied' : 'Copy JSON'}</button>
@@ -1298,7 +1296,7 @@ function DetailDrawer({ span, toolSpans, loading, error, onLoadDetails, onClose 
       <DisclosureType.Provider value={span.sender}><div className="drawer-grid">
         {span.sender === 'llm' && <>
         <JsonSection title="System prompt" value={span.system_prompt} wide loading={loading} error={error} onOpen={onLoadDetails} />
-        <LazyUserInputsSection traceId={span.trace_id} spanId={span.span_id} />
+        <LazyUserInputsSection key={span.ended_at ?? 'running'} traceId={span.trace_id} spanId={span.span_id} />
         <JsonSection title="Output" value={outputText(span.output)} loading={loading} error={error} onOpen={onLoadDetails} />
         <JsonSection title="Tools called" loading={loading} error={error} onOpen={onLoadDetails}><ToolCalls calls={span.tools_called} /></JsonSection>
         <TokenUsageSection usage={span.token_usage ?? {}} loading={loading} error={error} onOpen={onLoadDetails} />
@@ -1345,7 +1343,7 @@ function ToolInvocation({ timeline, selected, selectedLoading, selectedError, on
   const failure = selected ? selectedError : error
   const onOpen = selected ? onLoadSelected : () => setRequested(true)
   return <section className="tool-invocation wide" aria-label={`Tool invocation ${timeline.span_id}`}>
-    <h3>{span.tool_name ?? 'Tool'} <small>#{shortId(span.span_id)}</small></h3>
+    <h3>{span.tool_name ?? 'Tool'}</h3>
     <div className="tool-invocation-fields">
       <JsonSection title="Tool arguments" loading={loading} error={failure} onOpen={onOpen}><ToolCalls calls={span.tools_called} tools={span.tools} showTypes showName={false} /></JsonSection>
       <JsonSection title="Tool result" loading={loading} error={failure} onOpen={onOpen}><ToolResults results={span.tool_call_results} /></JsonSection>
@@ -1355,19 +1353,14 @@ function ToolInvocation({ timeline, selected, selectedLoading, selectedError, on
 }
 
 export function UserInputsSection({ inputs, defaultOpen = false }: { inputs: unknown[]; defaultOpen?: boolean }) {
+  const visibleInputs = inputs.filter(isVisibleInput)
   return (
     <details className="user-inputs-section wide" open={defaultOpen}>
-      <summary>User inputs <span>{inputs.length}</span></summary>
-      <div className="user-input-list">
-        {inputs.length === 0 && <div className="detail-empty">No user inputs</div>}
-        {inputs.map((input, index) => (
-          <article className="user-input-item" key={index}>
-            <header>
-              <span>Input {String(index + 1).padStart(2, '0')}</span>
-              <b>{inputLabel(input)}</b>
-            </header>
-            <InputContent input={input} />
-          </article>
+      <summary>User inputs <span>{visibleInputs.length}</span></summary>
+      <div className="user-input-list input-chat">
+        {visibleInputs.length === 0 && <div className="detail-empty">No user inputs</div>}
+        {visibleInputs.map((input, index) => (
+          <InputMessage input={input} key={index} />
         ))}
       </div>
     </details>
@@ -1392,8 +1385,9 @@ function useRememberedDisclosure(field: string, onOpen: () => void): [boolean, (
   return [open, setOpen]
 }
 
-function LazyUserInputsSection({ traceId, spanId }: { traceId: number; spanId: number }) {
+export function LazyUserInputsSection({ traceId, spanId }: { traceId: number; spanId: number }) {
   const [inputs, setInputs] = useState<unknown[]>([])
+  const visibleInputs = useMemo(() => inputs.filter(isVisibleInput), [inputs])
   const [total, setTotal] = useState<number | null>(null)
   const [hasMore, setHasMore] = useState(true)
   const [loading, setLoading] = useState(false)
@@ -1420,6 +1414,10 @@ function LazyUserInputsSection({ traceId, spanId }: { traceId: number; spanId: n
   const [open, setOpen] = useRememberedDisclosure('User inputs', () => {
     if (total === null) void loadMore()
   })
+  useEffect(() => {
+    // Keep offsets based on raw items; an invisible page must not block pagination.
+    if (open && total !== null && !visibleInputs.length && hasMore && !loading && !error) void loadMore()
+  }, [open, total, visibleInputs.length, hasMore, loading, error, loadMore])
 
   return (
     <details
@@ -1430,30 +1428,52 @@ function LazyUserInputsSection({ traceId, spanId }: { traceId: number; spanId: n
         setOpen(nextOpen)
       }}
     >
-      <summary>User inputs {total !== null && <span>{total}</span>}</summary>
+      <summary>User inputs {total !== null && <span>{visibleInputs.length}{hasMore ? '+' : ''}</span>}</summary>
       {open && <div
-        className="user-input-list lazy"
+        className="user-input-list input-chat lazy"
         onScroll={(event) => {
           const element = event.currentTarget
           if (element.scrollHeight - element.scrollTop - element.clientHeight <= 40) void loadMore()
         }}
       >
-        {!loading && !error && inputs.length === 0 && <div className="detail-empty">No user inputs</div>}
-        {inputs.map((input, index) => (
-          <article className="user-input-item" key={index}>
-            <header>
-              <span>Input {total === null ? '—' : String(total - index).padStart(2, '0')}</span>
-              <b>{inputLabel(input)}</b>
-            </header>
-            <InputContent input={input} />
-          </article>
+        {!loading && !error && !hasMore && visibleInputs.length === 0 && <div className="detail-empty">No user inputs</div>}
+        {visibleInputs.map((input, index) => (
+          <InputMessage input={input} key={index} />
         ))}
         {loading && <div className="section-loading">Loading inputs…</div>}
         {error && <button className="section-retry" onClick={() => void loadMore()}>{error} · Retry</button>}
-        {!loading && !error && inputs.length > 0 && !hasMore && <div className="detail-empty">All inputs loaded</div>}
+        {!loading && !error && hasMore && <button className="section-retry" onClick={() => void loadMore()}>Load more inputs</button>}
+        {!loading && !error && visibleInputs.length > 0 && !hasMore && <div className="detail-empty">All inputs loaded</div>}
       </div>}
     </details>
   )
+}
+
+function isVisibleInput(input: unknown): boolean {
+  const item = inputRecord(input)
+  return item?.type !== 'reasoning' || decodeEscapedText(reasoningText(item.summary)).trim().length > 0
+}
+
+function InputMessage({ input }: { input: unknown }) {
+  const item = inputRecord(input)
+  const role = item?.role ?? item?.type
+  const model = ['function_call', 'reasoning', 'ai', 'assistant'].includes(String(item?.type))
+    || role === 'ai' || role === 'assistant'
+  const source = inputRecord(item?.source)
+  const name = model ? 'model' : role === 'tool' || role === 'function_call_output'
+    ? (typeof item?.name === 'string' && item.name ? item.name : 'tool')
+    : role === 'system' || role === 'developer'
+      ? (typeof source?.id === 'string' && source.id ? source.id : 'system') : 'human'
+  const avatar = role === 'system' || role === 'developer'
+    ? (typeof source?.avatar === 'string' && source.avatar ? source.avatar : name.slice(0, 1).toUpperCase())
+    : model ? 'M' : name.slice(0, 1).toUpperCase()
+  return <article className={`input-message ${model ? 'from-model' : 'from-context'}`} aria-label={`${inputLabel(input)} from ${name}`}>
+    <div className="user-input-item input-bubble">
+      <header><b>{inputLabel(input)}</b></header>
+      <InputContent input={input} />
+    </div>
+    <footer className="input-identity"><span className="input-avatar" aria-hidden="true">{avatar}</span><span>{name}</span></footer>
+  </article>
 }
 
 function InputContent({ input }: { input: unknown }) {
@@ -1468,7 +1488,14 @@ function InputContent({ input }: { input: unknown }) {
     return <pre>{decodeEscapedText(reasoningText(item.summary))}</pre>
   }
   const content = item?.type === 'message' ? item.content : input
-  return <pre>{decodeEscapedText(typeof content === 'string' ? content : formatValue(content))}</pre>
+  return <pre>{decodeEscapedText(messageContentText(content))}</pre>
+}
+
+function messageContentText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) return content.map(messageContentText).join('\n')
+  const block = inputRecord(content)
+  return typeof block?.text === 'string' ? block.text : formatValue(content)
 }
 
 function inputRecord(input: unknown): Record<string, unknown> | null {
@@ -1485,14 +1512,12 @@ function inputLabel(input: unknown): string {
 }
 
 function reasoningText(summary: unknown): string {
+  if (typeof summary === 'string') return summary
   if (Array.isArray(summary)) {
-    return summary.map((item) => {
-      const record = inputRecord(item)
-      return typeof record?.text === 'string' ? record.text : formatValue(item)
-    }).join('\n')
+    return summary.map(reasoningText).filter(Boolean).join('\n')
   }
   const record = inputRecord(summary)
-  return typeof record?.text === 'string' ? record.text : formatValue(summary)
+  return typeof record?.text === 'string' ? record.text : ''
 }
 
 function TokenUsageSection({ usage, loading, error, onOpen }: {
@@ -1624,12 +1649,6 @@ function traceDisplayName(trace: Pick<TraceListItem, 'trace_id' | 'display_name'
 
 function traceHeading(trace: Pick<TraceListItem, 'trace_id' | 'display_name'>): string {
   return trace.display_name || `Trace ${shortId(trace.trace_id)}`
-}
-
-function llmLabel(span: TraceSpan): string {
-  const calls = span.tools_called ?? []
-  if (Array.isArray(calls) && calls.length) return `LLM · ${calls.length} tool${calls.length === 1 ? '' : 's'}`
-  return 'LLM response'
 }
 
 function shortId(value: number): string {

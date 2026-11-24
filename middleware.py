@@ -91,9 +91,8 @@ class LLMTraceMiddleware(NTraceMiddleware):
         binding = self.trace.current_binding
         if binding is None:
             return
-        messages = list(request.messages)
         self._send(event_type="start", span_id=span_id, parent_span_id=self.trace.latest_host_span_id,
-                   system_prompt=request.system_prompt, user_inputs=user_inputs(messages))
+                   system_prompt=request.system_prompt)
 
     def _emit_model_end(self, request: ModelRequest, response: ModelResponse, span_id: int) -> None:
         binding = self.trace.current_binding
@@ -101,6 +100,7 @@ class LLMTraceMiddleware(NTraceMiddleware):
             return
         result = list(response.result)
         self._send(event_type="end", span_id=span_id, parent_span_id=self.trace.latest_host_span_id,
+                   user_inputs=user_inputs([*request.messages, *result]),
                    output=json_value(result), token_usage=normalize_token_usage(result),
                    tools_called=tool_calls(result))
 
@@ -109,6 +109,7 @@ class LLMTraceMiddleware(NTraceMiddleware):
         if binding is None:
             return
         self._send(event_type="end", span_id=span_id, parent_span_id=self.trace.latest_host_span_id,
+                   user_inputs=user_inputs(request.messages),
                    data={"error_type": type(error).__name__, "error": str(error)})
 
 

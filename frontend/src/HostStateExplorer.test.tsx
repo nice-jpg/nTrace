@@ -4,6 +4,14 @@ import HostStateExplorer from './HostStateExplorer'
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); sessionStorage.clear() })
 
+it('shows the host state directly when no middleware changes exist', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items: [], next_cursor: null }) })))
+  render(<HostStateExplorer traceId={1} hostId={2} state={{ page: 'merchant' }} />)
+  await waitFor(() => expect(screen.queryByText('Loading middleware…')).not.toBeInTheDocument())
+  expect(screen.queryByText('No recorded middleware changes in this Host span.')).not.toBeInTheDocument()
+  expect(screen.getByText(/page: merchant/)).toBeInTheDocument()
+})
+
 it('opens the first recorded change instead of silently showing the uncolored host snapshot', async () => {
   const rows = [
     { observation_id: 7, middleware_name: 'ReadOnly', change_count: 0 },

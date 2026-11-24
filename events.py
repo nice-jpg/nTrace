@@ -85,11 +85,22 @@ def user_inputs(messages: Sequence[Any]) -> list[Any]:
     """Serialize model inputs as typed Responses-style items."""
 
     inputs: list[Any] = []
+    tool_names: dict[str, str] = {}
     for message in messages:
         content = message_content(message)
         role = message_role(message)
         if content not in (None, "", []):
-            inputs.append({"type": "message", "role": role, "content": json_value(content)})
+            item = {"type": "message", "role": role, "content": json_value(content)}
+            if role == "tool":
+                name = _message_field(message, "name") or tool_names.get(_message_field(message, "tool_call_id"))
+                if isinstance(name, str) and name:
+                    item["name"] = name
+            if role in {"system", "developer"}:
+                metadata = _message_field(message, "response_metadata")
+                middleware = metadata.get("middleware") if isinstance(metadata, Mapping) else None
+                if isinstance(middleware, str) and middleware:
+                    item["source"] = {"id": middleware, "avatar": middleware[0].upper()}
+            inputs.append(item)
 
         additional_kwargs = _message_field(message, "additional_kwargs")
         if isinstance(additional_kwargs, Mapping):
@@ -98,6 +109,8 @@ def user_inputs(messages: Sequence[Any]) -> list[Any]:
 
         for call in _message_field(message, "tool_calls") or []:
             inputs.append(_function_call(call))
+            if isinstance(call, Mapping) and isinstance(call.get("id"), str) and isinstance(call.get("name"), str):
+                tool_names[call["id"]] = call["name"]
     return inputs
 
 
